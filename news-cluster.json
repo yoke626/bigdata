@@ -1,0 +1,9 @@
+{
+  "coordinator": 8100,
+  "nodes": [8101, 8102],
+  "dimension": 128,
+  "shard_strategy": "parity",
+  "timeout_seconds": 10,
+  "data_directory": "runtime/news-2026-full",
+  "news": true
+}

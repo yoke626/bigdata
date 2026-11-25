@@ -1,0 +1,217 @@
+import contextlib
+import hashlib
+import hmac
+import http.client
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG = ROOT / "news-cluster.json"
+
+
+class Problem(Exception):
+    def __init__(self, status, message):
+        self.status = status
+        super().__init__(message)
+
+
+def check(ok, message, status=400):
+    if not ok:
+        raise Problem(status, message)
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def shard_for(ident, strategy):
+    if strategy == "parity":
+        return ident % 2
+    digest = hashlib.blake2b(ident.to_bytes(8, "big"), digest_size=1).digest()
+    return digest[0] % 2
+
+
+class Config:
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        self.port = data["coordinator"]
+        self.nodes = data["nodes"]
+        self.dim = data["dimension"]
+        self.timeout = data["timeout_seconds"]
+        self.news = data.get("news", False)
+        self.shard_strategy = data.get("shard_strategy", "parity")
+        if self.shard_strategy not in ("parity", "hash"):
+            raise ValueError("shard_strategy 必须是 parity 或 hash")
+        assert len(self.nodes) == 2 and len(set([self.port, *self.nodes])) == 3
+        assert 1 <= self.dim <= 256 and self.timeout > 0
+        self.folder = self.path.parent / data["data_directory"]
+        self.folder.mkdir(parents=True, exist_ok=True)
+        # A SQLite transaction initializes one shared control token even on concurrent startup.
+        with database(self.folder / "control.db") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS control (id INTEGER PRIMARY KEY, token TEXT)")
+            db.execute("INSERT OR IGNORE INTO control VALUES (1,?)", (os.urandom(24).hex(),))
+            self.token = db.execute("SELECT token FROM control").fetchone()[0]
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, dimension INTEGER)"
+            )
+            db.execute("INSERT OR IGNORE INTO settings VALUES (1,?)", (self.dim,))
+            if db.execute("SELECT dimension FROM settings WHERE id=1").fetchone()[0] != self.dim:
+                raise ValueError("此数据目录已使用其他向量维度，请为新维度配置新的 data_directory")
+
+    def launch(self, role):
+        with (self.folder / f"{role}.log").open("ab") as log:
+            return subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    str(ROOT / "manage.py"),
+                    "--config",
+                    str(self.path),
+                    "serve",
+                    role,
+                ],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                start_new_session=(os.name != "nt"),
+            )
+
+
+@contextlib.contextmanager
+def database(path):
+    conn = sqlite3.connect(path, timeout=5)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def rpc(port, path, body=None, *, method=None, token=None, timeout=2):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Cluster-Token"] = token
+    try:
+        conn.request(
+            method or ("GET" if body is None else "POST"),
+            path,
+            body=None if body is None else encode(body),
+            headers=headers,
+        )
+        response = conn.getresponse()
+        result = json.loads(response.read())
+        if response.status >= 400:
+            raise Problem(response.status, result.get("error", "节点请求失败"))
+        return result
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise Problem(503, f"端口 {port} 的服务不可达或响应超时") from exc
+    finally:
+        conn.close()
+
+
+def validate_vector(value, dim):
+    check(isinstance(value, list) and len(value) == dim, f"向量必须包含 {dim} 个数值")
+    check(
+        all(type(x) in (int, float) and abs(x) <= 1e100 and math.isfinite(x) for x in value),
+        "向量坐标必须是有限数值，绝对值不超过 1e100",
+    )
+    return value
+
+
+def valid_id(value):
+    check(type(value) is int and 0 <= value <= 9007199254740991, "ID 必须是非负安全整数")
+    return value
+
+
+def news_k(value):
+    check(type(value) is int and 1 <= value <= 100, "快讯推荐的 K 须为 1–100 的整数")
+    return value
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
+class Handler(BaseHTTPRequestHandler):
+    def dispatch(self):
+        try:
+            host = self.headers.get("Host", "")
+            allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
+            check(host in allowed, "仅接受本机访问", 403)
+            origin = self.headers.get("Origin")
+            check(origin is None or origin == f"http://{host}", "请求来源不匹配", 403)
+            path = urlsplit(self.path).path
+            private = self.server.internal or path.startswith("/_")
+            if private:
+                check(
+                    hmac.compare_digest(
+                        self.headers.get("X-Cluster-Token", ""), self.server.cfg.token
+                    ),
+                    "无效集群凭据",
+                    403,
+                )
+            body = {}
+            if self.command in ("PUT", "POST", "DELETE"):
+                check(self.headers.get_content_type() == "application/json", "请求须为 JSON", 415)
+                length = int(self.headers.get("Content-Length", 0))
+                check(0 <= length <= 8_000_000, "请求体过大", 413)
+
+                def invalid_constant(name):
+                    raise ValueError(name)
+
+                body = json.loads(self.rfile.read(length) or b"{}", parse_constant=invalid_constant)
+                check(isinstance(body, dict), "请求体须为对象")
+            if path == "/_identity" and self.command == "GET":
+                result = {"role": self.server.role, "pid": os.getpid()}
+            elif path == "/_stop" and self.command == "POST":
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                result = {"stopping": True}
+            else:
+                result = self.server.app.handle(self.command, path, body, self.headers)
+            if isinstance(result, tuple):
+                mime, raw = result
+                self.reply(200, raw, mime)
+            else:
+                self.reply(200, encode(result))
+        except Problem as exc:
+            self.reply(exc.status, encode({"error": str(exc)}))
+        except TimeoutError:
+            self.reply(408, encode({"error": "读取请求超时"}))
+        except (ValueError, UnicodeError, OverflowError, RecursionError):
+            self.reply(400, encode({"error": "请求参数或 JSON 格式无效"}))
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            self.reply(500, encode({"error": "服务内部错误，请查看进程日志"}))
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def reply(self, status, body, mime="application/json; charset=utf-8"):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (ConnectionError, OSError):
+            pass
+
+    do_GET = do_POST = do_PUT = do_DELETE = dispatch

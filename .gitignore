@@ -1,0 +1,7 @@
+runtime/
+__pycache__/
+.ruff_cache/
+*.pyc
+experiment-results/
+/dadake.top.jpg
+/大数据技术课程考核大作业说明 2026.docx

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>快讯索引 · 中文新闻相似推荐</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/news.css">
+  <script defer src="/news.js"></script>
+  <script defer src="/acceptance.js"></script>
+  <script defer src="/live-experiments.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="快讯索引首页"><span class="brand-mark" aria-hidden="true">讯</span>快讯索引</a>
+      <nav aria-label="页面导航">
+        <a href="#cluster">集群拓扑</a>
+        <a href="#news">快讯与推荐</a>
+      </nav>
+      <span class="state" id="health" data-state="waiting" role="status">正在连接</span>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div>
+        <span class="eyebrow">2026 中文财经快讯</span>
+        <h1 id="title">中文新闻快讯相似推荐</h1>
+        <p>点开一条快讯，查看相近报道，追踪每个分片如何参与排序。</p>
+      </div>
+      <a class="source-link" href="https://huggingface.co/datasets/TriadParty/jevm-news" target="_blank" rel="noreferrer">查看数据集 <span aria-hidden="true">↗</span></a>
+    </section>
+
+    <section class="cluster panel" id="cluster" aria-labelledby="cluster-title">
+      <div class="section-head">
+        <div><h2 id="cluster-title">集群拓扑</h2><p id="shard-strategy">正在读取分片策略…</p></div>
+        <button type="button" class="button" id="refresh">刷新状态</button>
+      </div>
+      <dl class="metrics">
+        <div><dt>新闻总量</dt><dd id="count">—</dd></div>
+        <div><dt>可读数据节点</dt><dd id="node-count">—</dd></div>
+        <div><dt>逻辑分片</dt><dd id="shard-count">—</dd></div>
+        <div><dt>向量维度</dt><dd id="dimension">—</dd></div>
+      </dl>
+      <div class="coordinator">
+        <div><h3>协调节点</h3><p id="coordinator-info">等待连接</p></div>
+        <span id="revision" class="pill">—</span>
+      </div>
+      <div class="topology" id="nodes" aria-label="数据节点与分片">
+        <p class="empty">正在读取数据节点…</p>
+      </div>
+      <p id="cluster-message" class="message" role="status"></p>
+      <p id="node-action-message" class="message" role="status"></p>
+    </section>
+
+    <section class="workspace" id="news" aria-label="快讯列表与相似推荐">
+      <section class="panel feed" aria-labelledby="feed-title">
+        <div class="section-head">
+          <div><h2 id="feed-title">快讯列表</h2><p>按入库编号倒序</p></div>
+        </div>
+        <p id="feed-message" class="message" role="status"></p>
+        <div id="list" class="feed-list"></div>
+        <div class="pager">
+          <button type="button" class="button" id="prev" disabled>上一页</button>
+          <span id="page">第 1 页</span>
+          <button type="button" class="button" id="next" disabled>下一页</button>
+        </div>
+      </section>
+      <section class="panel related" aria-labelledby="related-title">
+        <div class="section-head">
+          <div><h2 id="related-title">相似推荐</h2><p>按所选距离从小到大排序</p></div>
+          <span class="pill" id="top-k-badge">Top 5</span>
+        </div>
+        <div class="search-controls">
+          <label class="search-mode" for="top-k">Top-K
+            <input id="top-k" type="number" min="1" max="100" step="1" value="5" required>
+          </label>
+          <label class="search-mode" for="search-metric">距离度量
+            <select id="search-metric">
+              <option value="l2">平方欧氏距离</option>
+              <option value="cosine">余弦距离</option>
+            </select>
+          </label>
+          <label class="search-mode" for="search-mode">检索方式
+            <select id="search-mode">
+              <option value="exact">分布式暴力检索</option>
+              <option value="single">单机暴力检索</option>
+              <option value="1">IVF 近似检索 · 每片探测 1 簇</option>
+              <option value="4">IVF 近似检索 · 每片探测 4 簇</option>
+              <option value="8">IVF 近似检索 · 每片探测 8 簇</option>
+            </select>
+          </label>
+        </div>
+        <a class="mobile-back" href="#feed-title">返回快讯列表 ↑</a>
+        <article id="selected" class="selected"></article>
+        <p id="note" class="message" role="status">点选一条快讯开始检索。</p>
+        <div id="query-trace" class="trace" hidden></div>
+        <ol id="hits" class="hits"></ol>
+      </section>
+    </section>
+    <section class="acceptance" id="acceptance" aria-labelledby="acceptance-title">
+      <div class="section-head acceptance-head">
+        <div><h2 id="acceptance-title">系统操作与实验</h2><p>在线测试使用当前选中的快讯。实验对照从当前语料抽样。</p></div>
+        <a class="button" href="#cluster">查看节点状态 ↑</a>
+      </div>
+      <div class="acceptance-grid">
+        <section class="panel acceptance-card" id="record-manager" aria-labelledby="records-title">
+          <h3 id="records-title">快讯管理</h3>
+          <p class="meta">录入或编辑快讯正文，系统自动生成检索向量。</p>
+          <div class="button-row record-tools">
+            <button type="button" class="button" id="record-new">新建快讯</button>
+            <button type="button" class="button" id="record-selected">载入已选快讯</button>
+          </div>
+          <form id="record-form">
+            <p class="meta" id="record-mode">新建快讯 · 由系统分配编号</p>
+            <label>正文<textarea id="record-text" rows="4" required minlength="4" maxlength="4000" placeholder="输入快讯的完整正文"></textarea></label>
+            <div class="field-row">
+              <label>来源<input id="record-source" type="text" maxlength="100" placeholder="可选，例如财联社"></label>
+              <label>发布时间<input id="record-date" type="datetime-local" step="1" required></label>
+            </div>
+            <div class="button-row">
+              <button type="submit" class="button record-save" id="record-save">添加快讯</button>
+              <button type="button" class="button stop-node" id="record-delete" hidden>删除快讯</button>
+            </div>
+          </form>
+          <p class="demo-message" id="record-output" role="status"></p>
+          <details class="record-details">
+            <summary>按编号查询与查看存储详情</summary>
+            <form class="field-row" id="record-lookup">
+              <label>快讯编号<input id="record-id" type="number" min="0" max="9007199254740991" step="1" required></label>
+              <button type="submit" class="button">查询快讯</button>
+            </form>
+            <pre id="record-stored" hidden></pre>
+          </details>
+        </section>
+        <section class="panel acceptance-card" aria-labelledby="checks-title">
+          <h3 id="checks-title">在线测试</h3>
+          <p class="meta">检查推荐结果、并发访问、异常处理和节点恢复。</p>
+          <p class="meta" id="acceptance-query">请从快讯列表选一条作为查询。</p>
+          <div class="button-row" id="check-buttons">
+            <button type="button" class="button" id="check-exact">暴力检索对照</button>
+            <button type="button" class="button" id="check-concurrency">运行并发测试</button>
+            <button type="button" class="button" id="check-errors">运行异常测试</button>
+            <button type="button" class="button" id="check-recovery">停节点并校验恢复</button>
+          </div>
+          <div id="check-output" class="check-output" role="status" aria-live="polite"><p class="meta">暴力检索对照使用当前距离度量。选择单机时，自动与分布式暴力检索比较。并发和故障测试使用分布式暴力检索。</p></div>
+        </section>
+      </div>
+      <section class="panel acceptance-card experiment-card" aria-labelledby="experiment-title">
+        <h3 id="experiment-title">实验对照</h3>
+        <div class="button-row experiment-links">
+          <a class="button" href="http://127.0.0.1:8100/#cluster">打开奇偶分片</a>
+          <a class="button" href="http://127.0.0.1:8200/#cluster">打开哈希分片</a>
+        </div>
+        <form id="experiment-form" class="experiment-form">
+          <p class="meta" id="experiment-settings">使用推荐区的距离度量和 Top-K。</p>
+          <div class="field-row">
+            <label>查询样本数<input id="experiment-queries" type="number" min="1" max="20" step="1" value="6" required></label>
+            <label>重复轮次<input id="experiment-repeats" type="number" min="1" max="3" step="1" value="1" required></label>
+            <label>并发档位<input id="experiment-clients" type="text" maxlength="24" value="1, 2, 4"></label>
+          </div>
+          <div class="button-row">
+            <button type="button" class="button" data-experiment="concurrency">运行并发对比</button>
+            <button type="button" class="button" data-experiment="shards">运行分片对比</button>
+            <button type="button" class="button" data-experiment="ivf">运行 IVF 对比</button>
+          </div>
+        </form>
+        <p id="experiment-progress" class="demo-message" role="status"></p>
+        <div id="live-experiment-results"></div>
+        <details>
+          <summary>历史实验记录</summary>
+          <div id="experiment-results"><p class="meta">正在读取历史记录…</p></div>
+        </details>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

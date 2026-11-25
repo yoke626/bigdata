@@ -1,0 +1,9 @@
+{
+  "coordinator": 8200,
+  "nodes": [8201, 8202],
+  "dimension": 128,
+  "shard_strategy": "hash",
+  "timeout_seconds": 10,
+  "data_directory": "runtime/news-2026-hash",
+  "news": true
+}
