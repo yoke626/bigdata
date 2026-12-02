@@ -5,3 +5,10 @@ __pycache__/
 experiment-results/
 /dadake.top.jpg
 /大数据技术课程考核大作业说明 2026.docx
+
+# 论文检索的本机环境、运行数据和外部模型
+/.venv/
+/.qa-browsers/
+/runtime-papers/
+/models/e5-small/
+*.part

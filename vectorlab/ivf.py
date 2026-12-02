@@ -1,39 +1,48 @@
-"""Deterministic per-shard IVF-Flat candidate selection."""
+"""IVF-Flat 把分片内的向量分组，查询时先检查中心最接近的几组。"""
 
 MAX_CLUSTERS = 32
 DEFAULT_PROBES = 4
 
 
 class InvertedFile:
-    def __init__(self, vectors):
-        count = min(MAX_CLUSTERS, max(1, len(vectors) // 16))
+    def __init__(self, matrix):
+        # 数据很少时只建一组，直接扫描。数据增多时，最多分成 32 组。
+        count = min(MAX_CLUSTERS, max(1, len(matrix) // 16))
         if count == 1:
             self.centers = None
-            self.buckets = [list(range(len(vectors)))]
+            self.buckets = [list(range(len(matrix)))]
             return
 
         import numpy as np
         from sklearn.cluster import MiniBatchKMeans
         from threadpoolctl import threadpool_limits
 
-        matrix = np.asarray(vectors, dtype=np.float64)
         model = MiniBatchKMeans(n_clusters=count, random_state=42, n_init=1, batch_size=1024)
         with threadpool_limits(limits=1):
             labels = model.fit_predict(matrix)
         self.centers = model.cluster_centers_
         norms = np.linalg.norm(self.centers, axis=1)
         self.unit_centers = self.centers / np.where(norms == 0, 1, norms)[:, None]
+        # 每组只保存原矩阵中的行号，精排时读取对应的原始向量。
         self.buckets = [[] for _ in range(count)]
         for position, label in enumerate(labels):
             self.buckets[label].append(position)
 
-    def shortlist(self, target, probes, k, cosine=False):
+    def shortlist(self, target, probes, k, cosine=False, *, eligible=None):
+        """返回候选行号及检查过的组数。符合筛选的候选不足 K 条时继续找。"""
+        if eligible is not None and not eligible:
+            return [], 0
         if self.centers is None:
-            return self.buckets[0], 1
-        distances = 1 - (self.unit_centers * target).sum(axis=1) if cosine else ((self.centers - target) ** 2).sum(axis=1)
+            positions = self.buckets[0]
+            return (positions if eligible is None else [i for i in positions if i in eligible]), 1
+        if cosine:
+            distances = 1 - (self.unit_centers * target).sum(axis=1)
+        else:
+            distances = ((self.centers - target) ** 2).sum(axis=1)
         candidates = []
         for visited, bucket in enumerate(distances.argsort(kind="stable"), start=1):
-            candidates.extend(self.buckets[bucket])
+            positions = self.buckets[bucket]
+            candidates.extend(positions if eligible is None else [i for i in positions if i in eligible])
             if visited >= probes and len(candidates) >= k:
                 break
         return candidates, visited

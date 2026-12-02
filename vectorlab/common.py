@@ -1,3 +1,4 @@
+"""三个进程共用的配置、数据库连接和 HTTP 通信。"""
 import contextlib
 import hashlib
 import hmac
@@ -18,6 +19,7 @@ DEFAULT_CONFIG = ROOT / "news-cluster.json"
 
 
 class Problem(Exception):
+    """可返回给调用方的错误，带有 HTTP 状态码。"""
     def __init__(self, status, message):
         self.status = status
         super().__init__(message)
@@ -33,6 +35,7 @@ def encode(value):
 
 
 def shard_for(ident, strategy):
+    """根据记录 ID 算出分片编号。相同 ID 始终落到同一个分片。"""
     if strategy == "parity":
         return ident % 2
     digest = hashlib.blake2b(ident.to_bytes(8, "big"), digest_size=1).digest()
@@ -40,6 +43,7 @@ def shard_for(ident, strategy):
 
 
 class Config:
+    """从 JSON 读取端口、向量维度和数据目录。"""
     def __init__(self, path):
         self.path = Path(path).resolve()
         data = json.loads(self.path.read_text(encoding="utf-8-sig"))
@@ -48,14 +52,21 @@ class Config:
         self.dim = data["dimension"]
         self.timeout = data["timeout_seconds"]
         self.news = data.get("news", False)
+        self.papers = data.get("papers", False)
+        self.paper_data = self.path.parent / data.get("paper_data", "data")
+        self.paper_model = self.path.parent / data.get("paper_model", "models/e5-small")
         self.shard_strategy = data.get("shard_strategy", "parity")
         if self.shard_strategy not in ("parity", "hash"):
             raise ValueError("shard_strategy 必须是 parity 或 hash")
-        assert len(self.nodes) == 2 and len(set([self.port, *self.nodes])) == 3
-        assert 1 <= self.dim <= 256 and self.timeout > 0
+        if len(self.nodes) != 2 or len({self.port, *self.nodes}) != 3:
+            raise ValueError("配置须提供两个数据节点，三个服务端口须互不相同")
+        if not (1 <= self.dim <= 1024 and self.timeout > 0):
+            raise ValueError("向量维度须在 1–1024 之间，等待时间须大于 0")
+        if self.papers and self.news:
+            raise ValueError("一个集群配置只能启用一种文本语料")
         self.folder = self.path.parent / data["data_directory"]
         self.folder.mkdir(parents=True, exist_ok=True)
-        # A SQLite transaction initializes one shared control token even on concurrent startup.
+        # 三个进程共用这个控制凭据。INSERT OR IGNORE 让先启动的进程生成一次即可。
         with database(self.folder / "control.db") as db:
             db.execute("CREATE TABLE IF NOT EXISTS control (id INTEGER PRIMARY KEY, token TEXT)")
             db.execute("INSERT OR IGNORE INTO control VALUES (1,?)", (os.urandom(24).hex(),))
@@ -68,6 +79,7 @@ class Config:
                 raise ValueError("此数据目录已使用其他向量维度，请为新维度配置新的 data_directory")
 
     def launch(self, role):
+        """启动指定角色的子进程，把运行日志写到数据目录。"""
         with (self.folder / f"{role}.log").open("ab") as log:
             return subprocess.Popen(
                 [
@@ -90,6 +102,7 @@ class Config:
 
 @contextlib.contextmanager
 def database(path):
+    """执行成功时提交，发生异常时回滚，退出时关闭连接。"""
     conn = sqlite3.connect(path, timeout=5)
     try:
         with conn:
@@ -99,6 +112,7 @@ def database(path):
 
 
 def rpc(port, path, body=None, *, method=None, token=None, timeout=2):
+    """通过本机 HTTP 调用另一个服务，并读取它返回的 JSON。"""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     headers = {"Content-Type": "application/json"}
     if token:
@@ -146,6 +160,7 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    """把 HTTP 请求交给当前进程处理，统一返回结果或错误。"""
     def dispatch(self):
         try:
             host = self.headers.get("Host", "")
@@ -154,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             check(origin is None or origin == f"http://{host}", "请求来源不匹配", 403)
             path = urlsplit(self.path).path
+            # 数据节点接口和启停接口只允许带集群凭据的请求。
             private = self.server.internal or path.startswith("/_")
             if private:
                 check(
@@ -177,7 +193,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/_identity" and self.command == "GET":
                 result = {"role": self.server.role, "pid": os.getpid()}
             elif path == "/_stop" and self.command == "POST":
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                # 先回传响应，再关服务，避免客户端把正常停机当成连接失败。
+                threading.Timer(0.05, self.server.shutdown).start()
                 result = {"stopping": True}
             else:
                 result = self.server.app.handle(self.command, path, body, self.headers)
@@ -190,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(exc.status, encode({"error": str(exc)}))
         except TimeoutError:
             self.reply(408, encode({"error": "读取请求超时"}))
-        except (ValueError, UnicodeError, OverflowError, RecursionError):
+        except (ValueError, OverflowError, RecursionError):
             self.reply(400, encode({"error": "请求参数或 JSON 格式无效"}))
         except Exception:
             import traceback
@@ -211,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (ConnectionError, OSError):
+        except OSError:
             pass
 
     do_GET = do_POST = do_PUT = do_DELETE = dispatch

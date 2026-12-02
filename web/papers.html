@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vector Atlas · 论文检索</title>
+  <link rel="stylesheet" href="/papers.css">
+  <script defer src="/papers.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="wrap bar-inner">
+      <a class="brand" href="/" aria-label="Vector Atlas 首页"><span class="mark" aria-hidden="true"></span>Vector Atlas</a>
+      <nav aria-label="页面导航"><a href="#search" data-collection="paper">论文检索</a><a href="#figures" data-collection="figure">实验图表</a><a href="#verification">系统验证</a></nav>
+      <span id="header-status" class="connection"><i></i>连接集群</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="search" class="hero" aria-labelledby="hero-title">
+      <p id="collection" class="collection">CCF-A 论文库</p>
+      <h1 id="hero-title">从问题出发，找到论文</h1>
+      <p id="intro" class="intro">用中文或英文描述研究问题，检索相关论文的标题与摘要。</p>
+      <div class="search-types" role="group" aria-label="检索内容">
+        <button type="button" data-collection="paper" aria-pressed="true">搜论文</button>
+        <button type="button" data-collection="figure" aria-pressed="false">搜实验图表</button>
+      </div>
+      <form id="search-form" class="search-form">
+        <label class="visually-hidden" for="query">检索问题</label>
+        <div class="query-wrap">
+          <span class="magnifier" aria-hidden="true"></span>
+          <input required id="query" type="search" minlength="2" maxlength="300" placeholder="例如，参数高效微调（PEFT、LoRA）怎样降低训练开销？">
+          <button id="submit" class="primary" type="submit">搜索论文 <span aria-hidden="true">↗</span></button>
+        </div>
+        <div class="examples"><span>试试</span>
+          <button type="button" data-query="参数高效微调 PEFT、LoRA 和 adapters 怎样降低大语言模型的训练开销？">大模型微调</button>
+          <button type="button" data-query="Which papers use diffusion models for image or video generation?">扩散模型</button>
+          <button type="button" data-query="How do vector indexes handle continuous updates and filtered queries?">向量索引</button>
+        </div>
+        <div class="filters">
+          <label>研究方向<select id="field"><option value="">全部方向</option></select></label>
+          <label>会议或期刊<select id="venue"><option value="">全部来源</option></select></label>
+          <label>发表年份<select id="year"><option value="">全部年份</option></select></label>
+          <label id="figure-type-label" hidden>图表类型<select id="figure_type"><option value="">全部图表</option><option value="figure">实验图</option><option value="table">实验表</option></select></label>
+          <label>检索模式<select id="mode"><option value="exact">分布式精确</option><option value="ivf">IVF 近似</option></select></label>
+          <label id="probe-label" hidden>探测簇数<select id="nprobe"><option>1</option><option selected>4</option><option>8</option><option>16</option><option>32</option></select></label>
+        </div>
+      </form>
+    </section>
+    <div class="workspace">
+      <section class="results" aria-labelledby="results-heading">
+        <div class="section-head"><h2 id="results-heading">检索结果</h2><span id="timing"></span></div>
+        <p id="message" class="message" role="status">输入一个问题，查看最相似的 5 篇论文。</p>
+        <div id="results"></div>
+      </section>
+      <aside id="verification" aria-labelledby="verification-heading">
+        <div class="section-head"><h2 id="verification-heading">系统验证</h2><span class="live">实时</span></div>
+        <section class="panel" aria-label="集群拓扑">
+          <div class="cluster-title"><strong>本机集群</strong><span id="revision">等待同步</span></div>
+          <div id="node-list"></div>
+          <p id="node-message" class="route-note" role="status"></p>
+        </section>
+        <section class="panel" aria-labelledby="route-title">
+          <div class="cluster-title"><h3 id="route-title">本次查询路由</h3><span id="recall"></span></div>
+          <p id="route-empty" class="route-note">查询后显示各分片候选及实际服务节点。</p>
+          <div id="routes"></div>
+        </section>
+        <details id="metrics" class="panel metrics" hidden>
+          <summary>答辩实验结果</summary>
+          <p id="bench-note" class="route-note"></p>
+          <div id="bench-table"></div>
+          <a href="/api/papers/benchmark" target="_blank" rel="noopener">查看原始验收记录 ↗</a>
+        </details>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

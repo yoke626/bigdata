@@ -1,4 +1,4 @@
-"""Run bounded, read-only comparisons on the live news cluster."""
+"""在新闻示例的运行环境中执行只读的对照实验。"""
 import hashlib
 import json
 import math

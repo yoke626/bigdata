@@ -1,0 +1,359 @@
+{
+  "recorded_at": "2026-12-02T06:50:04.277375+00:00",
+  "papers": 1000,
+  "figure_catalog": {
+    "venues": {
+      "ACL": "Annual Meeting of the Association for Computational Linguistics",
+      "CVPR": "IEEE/CVF Conference on Computer Vision and Pattern Recognition",
+      "FAST": "FAST",
+      "ICCV": "IEEE/CVF International Conference on Computer Vision",
+      "NeurIPS": "Neural Information Processing Systems"
+    },
+    "years": [
+      2026,
+      2025,
+      2024,
+      2023
+    ],
+    "fields": [
+      "机器学习",
+      "系统与数据库",
+      "自然语言处理",
+      "计算机视觉"
+    ],
+    "count": 54,
+    "revision": 11,
+    "source_count": 7
+  },
+  "assets_verified": 54,
+  "paper_compatibility": {
+    "queries": 24,
+    "previous_and_current_top5_match": true
+  },
+  "query_examples": [
+    {
+      "query": "OdinANN sustained insert performance on SIFT100M, P50 P90 and P99 search latency",
+      "filters": {},
+      "target": "odinann-figure-6.png",
+      "target_rank": 1,
+      "found": [
+        "odinann-figure-6.png",
+        "odinann-figure-8.png",
+        "odinann-figure-7.png",
+        "odinann-figure-10.png",
+        "odinann-figure-11.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 32,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 22,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        }
+      ]
+    },
+    {
+      "query": "FlashAttention-3 在 H100 上的 FP16 BF16 前向速度与序列长度",
+      "filters": {
+        "figure_type": "figure"
+      },
+      "target": "flash3-figure-5.png",
+      "target_rank": 1,
+      "found": [
+        "flash3-figure-5.png",
+        "flash3-figure-6.png",
+        "flash3-figure-7.png",
+        "memoryr1-figure-3.png",
+        "odinann-figure-6.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 20,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 14,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        }
+      ]
+    },
+    {
+      "query": "Memory-R1 消融实验：移除 Memory Manager 和 Answer Agent 的影响",
+      "filters": {
+        "year": 2026
+      },
+      "target": "memoryr1-figure-5.png",
+      "target_rank": 1,
+      "found": [
+        "memoryr1-figure-5.png",
+        "memoryr1-figure-6.png",
+        "memoryr1-table-1.png",
+        "memoryr1-figure-8.png",
+        "memoryr1-figure-4.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 9,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 7,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        }
+      ]
+    },
+    {
+      "query": "Segment Anything zero-shot edge detection BSDS500 ODS OIS",
+      "filters": {
+        "figure_type": "table",
+        "venue": "ICCV"
+      },
+      "target": "sam-table-3.png",
+      "target_rank": 1,
+      "found": [
+        "sam-table-3.png",
+        "sam-table-4.png",
+        "sam-table-5.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 3,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 3
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 0,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 0
+        }
+      ]
+    },
+    {
+      "query": "Video-MME MLLM accuracy on short medium long videos with and without subtitles",
+      "filters": {
+        "figure_type": "table"
+      },
+      "target": "videomme-table-4.png",
+      "target_rank": 1,
+      "found": [
+        "videomme-table-4.png",
+        "videomme-table-1.png",
+        "videomme-table-5.png",
+        "qlora-table-5.png",
+        "dust3r-table-4.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 12,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 8,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        }
+      ]
+    },
+    {
+      "query": "QLoRA 4-bit NF4 versus FP4 GLUE and Super-NaturalInstructions",
+      "filters": {
+        "figure_type": "table"
+      },
+      "target": "qlora-table-3.png",
+      "target_rank": 1,
+      "found": [
+        "qlora-table-3.png",
+        "qlora-table-4.png",
+        "qlora-table-2.png",
+        "qlora-table-6.png",
+        "qlora-table-5.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 12,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 8,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        }
+      ]
+    },
+    {
+      "query": "DUSt3R monocular depth estimation comparison across benchmarks",
+      "filters": {
+        "venue": "CVPR"
+      },
+      "target": "dust3r-table-2.png",
+      "target_rank": 1,
+      "found": [
+        "dust3r-table-2.png",
+        "dust3r-table-3.png",
+        "dust3r-figure-4.png",
+        "dust3r-figure-5.png",
+        "dust3r-table-1.png"
+      ],
+      "routes": [
+        {
+          "shard": 0,
+          "node": 1,
+          "replica": false,
+          "scanned": 7,
+          "total": 32,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        },
+        {
+          "shard": 1,
+          "node": 2,
+          "replica": false,
+          "scanned": 8,
+          "total": 22,
+          "clusters": 0,
+          "probed": 0,
+          "candidates": 5
+        }
+      ]
+    }
+  ],
+  "routes": {
+    "healthy": [
+      {
+        "shard": 0,
+        "node": 1,
+        "replica": false,
+        "scanned": 32,
+        "total": 32,
+        "clusters": 0,
+        "probed": 0,
+        "candidates": 5
+      },
+      {
+        "shard": 1,
+        "node": 2,
+        "replica": false,
+        "scanned": 22,
+        "total": 22,
+        "clusters": 0,
+        "probed": 0,
+        "candidates": 5
+      }
+    ],
+    "failover": [
+      {
+        "shard": 0,
+        "node": 2,
+        "replica": true,
+        "scanned": 32,
+        "total": 32,
+        "clusters": 0,
+        "probed": 0,
+        "candidates": 5
+      },
+      {
+        "shard": 1,
+        "node": 2,
+        "replica": false,
+        "scanned": 22,
+        "total": 22,
+        "clusters": 0,
+        "probed": 0,
+        "candidates": 5
+      }
+    ],
+    "recovered": [
+      {
+        "shard": 0,
+        "node": 1,
+        "replica": false,
+        "scanned": 32,
+        "total": 32,
+        "clusters": 0,
+        "probed": 0,
+        "candidates": 5
+      },
+      {
+        "shard": 1,
+        "node": 2,
+        "replica": false,
+        "scanned": 22,
+        "total": 22,
+        "clusters": 0,
+        "probed": 0,
+        "candidates": 5
+      }
+    ]
+  }
+}

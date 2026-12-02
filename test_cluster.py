@@ -1,4 +1,4 @@
-"""End-to-end checks using separate processes, free ports and disposable databases."""
+"""用临时数据库和本机端口，启动独立进程做端到端测试。"""
 
 import http.client
 import json
@@ -168,6 +168,22 @@ class ClusterTest(unittest.TestCase):
             self.request(f"/api/nodes/{n}/start", "POST", {})
         self.assertEqual(self.request("/api/status")["count"], 3)
         self.assertEqual(self.request("/api/records/2")["metadata"], rows[0]["metadata"])
+
+    def test_equal_l2_distances_sort_by_id(self):
+        for ident, vector in [
+            (20, [0.875, 0.21875, 0.4375]),
+            (21, [0.625, 0.03125, 0.1875]),
+        ]:
+            self.request("/api/records", "POST", {"id": ident, "vector": vector})
+            self.addCleanup(self.request, f"/api/records/{ident}", "DELETE", {})
+
+        # 两个向量和查询的差值逐维互为相反数，平方距离应相同。
+        for mode in ("exact", "single"):
+            response = self.request("/api/search", "POST", {
+                "vector": [0.75, 0.125, 0.3125], "k": 2, "mode": mode,
+            })
+            self.assertEqual([row["id"] for row in response["rows"]], [20, 21])
+            self.assertEqual([row["distance"] for row in response["rows"]], [0.0400390625] * 2)
 
 
 class HashClusterTest(ClusterTest):

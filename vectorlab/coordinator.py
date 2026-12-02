@@ -1,3 +1,4 @@
+"""协调节点接收客户端请求，把查询和写入转发给两个数据节点。"""
 import hashlib
 import json
 import math
@@ -13,11 +14,23 @@ from .common import ROOT, Problem, check, database, encode, news_k, rpc, shard_f
 from .experiments import NewsExperiments
 from .ivf import DEFAULT_PROBES, MAX_CLUSTERS
 from .news_vectors import NewsEncoder
-from .ranking import top_k, unit_vector
+from .papers import ASSET_NAME, PaperSearch, collection_of, matches_filters, paper_filters, seed_figures, seed_papers
+from .ranking import top_k, top_k_matrix, unit_vector
+
+PAPER_FILES = {"/": "papers.html", "/papers.js": "papers.js", "/papers.css": "papers.css"}
+NEWS_FILES = {
+    "/": "news.html",
+    "/news.js": "news.js",
+    "/news.css": "news.css",
+    "/acceptance.js": "acceptance.js",
+    "/acceptance-results.json": "acceptance-results.json",
+    "/live-experiments.js": "live-experiments.js",
+    "/favicon.svg": "favicon.svg",
+}
 
 
 class Coordinator:
-    """Publish a revision only after both nodes have durably applied it."""
+    """等两个节点都保存了写入，才把相应版本开放给查询。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -26,7 +39,8 @@ class Coordinator:
         self.encoder = None
         self.local_lock = threading.Lock()
         self.local_cache = (-1, {})
-        self.experiments = NewsExperiments(self)
+        self.experiments = NewsExperiments(self) if cfg.news else None
+        self.papers = PaperSearch(self) if cfg.papers else None
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.path = cfg.folder / "coordinator.db"
         with database(self.path) as db:
@@ -39,15 +53,21 @@ class Coordinator:
                 from itertools import islice
                 with (cfg.folder / "news.jsonl").open(encoding="utf-8") as corpus:
                     while batch := list(islice(corpus, 200)):
-                        # The corpus builder has already encoded each validated row as JSON.
+                        # 新闻语料准备程序已把每条记录写成一行 JSON。
                         rows = "[" + ",".join(line.strip() for line in batch) + "]"
                         db.execute("INSERT INTO journal(rows,digest,committed) VALUES (?,'',0)", (rows,))
+            if cfg.papers:
+                # 首次启动导入论文。图表可能后续加入，导入函数会判断清单是否已处理。
+                if not db.execute("SELECT 1 FROM journal LIMIT 1").fetchone():
+                    seed_papers(db, cfg)
+                seed_figures(db, cfg)
         self.stopping = threading.Event()
         self.worker = threading.Thread(target=self.maintenance, daemon=True)
         self.worker.start()
 
     def close(self):
-        self.experiments.cancel.set()
+        if self.experiments:
+            self.experiments.cancel.set()
         self.stopping.set()
         self.worker.join()
         self.pool.shutdown()
@@ -56,13 +76,14 @@ class Coordinator:
         return rpc(self.cfg.nodes[n], path, body, token=self.cfg.token, timeout=self.cfg.timeout)
 
     def head(self):
+        """返回最新的已提交版本号。每次查询只取一次这个值。"""
         with database(self.path) as db:
             return db.execute(
                 "SELECT COALESCE(MAX(rev),0) FROM journal WHERE committed=1"
             ).fetchone()[0]
 
     def synchronize(self):
-        # Called under the writer lock. Replaying the same revision is idempotent.
+        """按版本补给节点漏掉的写入。调用方已持有写锁。"""
         for n in range(2):
             progress = self.call(n, "/health")["applied"]
             with database(self.path) as db:
@@ -70,6 +91,7 @@ class Coordinator:
                     "SELECT rev, rows FROM journal WHERE rev>? ORDER BY rev", (progress,)
                 ):
                     self.call(n, "/apply", {"rev": rev, "rows": json.loads(rows)})
+        # 两个数据节点都成功接收后，才把待处理版本设为可读。
         with database(self.path) as db:
             db.execute("UPDATE journal SET committed=1 WHERE committed=0")
 
@@ -83,6 +105,7 @@ class Coordinator:
             self.stopping.wait(1.5)
 
     def read_shard(self, shard, path, payload):
+        """优先访问该分片的主节点。主节点暂不可用时，试另一个节点的副本。"""
         for n in (shard, 1 - shard):
             try:
                 result = self.call(n, path, {**payload, "shard": shard})
@@ -92,7 +115,15 @@ class Coordinator:
                     raise
         raise Problem(503, f"分片 {shard} 的两个副本均不可读取，请恢复节点后重试")
 
+    def read_record(self, ident, revision):
+        """先用 ID 定位分片，再读取该版本中的一条记录。"""
+        shard = shard_for(ident, self.cfg.shard_strategy)
+        result, _ = self.read_shard(shard, "/get", {"id": ident, "rev": revision})
+        rows = result["rows"]
+        return rows[0] if rows else None
+
     def collect(self, path, payload):
+        """同时查询两个分片，收集它们的结果和实际服务节点。"""
         futures = [self.pool.submit(self.read_shard, shard, path, payload) for shard in range(2)]
         rows, routes = [], []
         for future in futures:
@@ -116,17 +147,22 @@ class Coordinator:
               f"探测簇数须为 1–{MAX_CLUSTERS} 的整数")
         return {"mode": mode, "metric": metric, "nprobe": probes}
 
-    def search(self, vector, k, revision, options):
+    def search(self, vector, k, revision, options, filters=None, *, collection=None):
+        """单机模式扫描完整快照，分布式模式合并各分片的候选结果。"""
+        filters = filters or {}
         if options["mode"] == "single":
-            return self.local_search(self.local_view(revision), vector, k, options["metric"])
+            return self.local_search(self.local_view(revision), vector, k, options["metric"],
+                                     filters=filters, collection=collection)
         if options["metric"] == "cosine":
             check(any(vector), "余弦距离的查询向量不能全为零")
-        rows, routes = self.collect("/search", {"vector": vector, "k": k, "rev": revision, **options})
+        rows, routes = self.collect("/search", {"vector": vector, "k": k, "rev": revision,
+                                                "filters": filters, "collection": collection, **options})
+        # 距离一样时按 ID 排序，保证各分片结果的合并顺序稳定。
         rows.sort(key=lambda row: (row["distance"], row["id"]))
         return rows, routes
 
     def local_view(self, revision):
-        """Replay the committed corpus locally and cache only the newest requested snapshot."""
+        """重放已提交的日志，得到该版本下能读到的全部记录。"""
         with self.local_lock:
             newest, cached = self.local_cache
             if revision == newest:
@@ -138,23 +174,27 @@ class Coordinator:
                     for row in json.loads(changes):
                         if "vector" in row:
                             rows[row["id"]] = row
-                        else:
+                        else:  # 日志中只含 ID 的写入代表删除。
                             rows.pop(row["id"], None)
-            for row in rows.values():
-                row["norm"] = math.hypot(*row["vector"])
+            if not self.papers:
+                for row in rows.values():
+                    row["norm"] = math.hypot(*row["vector"])
             if revision > newest:
                 self.local_cache = (revision, rows)
             return rows
 
     @staticmethod
-    def local_search(records, vector, k, metric, exclude=None):
+    def local_search(records, vector, k, metric, exclude=None, filters=None, collection=None):
         if metric == "cosine":
             check(any(vector), "余弦距离的查询向量不能全为零")
         unit = unit_vector(vector) if metric == "cosine" else None
-        candidates = (row for ident, row in records.items() if ident != exclude)
-        hits = top_k(candidates, vector, k, unit)
-        count = len(records) - (exclude in records)
-        return hits, [{"local": True, "scanned": count, "total": count, "candidates": len(hits)}]
+        cohort = [row for ident, row in records.items() if ident != exclude
+                  and (collection is None or collection_of(row) == collection)]
+        candidates = [row for row in cohort if matches_filters(row, filters)] if filters else cohort
+        rank = top_k if collection is None else top_k_matrix
+        hits = rank(candidates, vector, k, unit)
+        return hits, [{"local": True, "scanned": len(candidates), "total": len(cohort),
+                       "candidates": len(hits)}]
 
     def related_at(self, ident, revision, options, k):
         started = time.perf_counter()
@@ -164,10 +204,8 @@ class Coordinator:
             check(original is not None, "快讯不存在", 404)
             hits, routes = self.local_search(records, original["vector"], k, options["metric"], exclude=ident)
         else:
-            shard = shard_for(ident, self.cfg.shard_strategy)
-            record, _ = self.read_shard(shard, "/get", {"rev": revision, "id": ident})
-            check(record["rows"], "快讯不存在", 404)
-            original = record["rows"][0]
+            original = self.read_record(ident, revision)
+            check(original is not None, "快讯不存在", 404)
             rows, routes = self.search(original["vector"], k + 1, revision, options)
             hits = [row for row in rows if row["id"] != ident][:k]
         original_terms = set(self.news_terms(original))
@@ -237,6 +275,7 @@ class Coordinator:
                                                "date": published, "terms": terms}}
 
     def mutate(self, method, record_id, body, key, *, auto_id=False, merge_metadata=False):
+        """校验一次新增、修改或删除，再把它写入版本日志并同步。"""
         ident = None if auto_id else valid_id(record_id)
         row = {"id": ident}
         if method != "DELETE":
@@ -250,6 +289,7 @@ class Coordinator:
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         check(key is None or 1 <= len(key) <= 128, "请求标识长度须为 1–128")
         with self.lock:
+            # 同一请求标识和内容代表重试，返回原来的写入结果。
             if key:
                 with database(self.path) as db:
                     previous = db.execute(
@@ -266,19 +306,17 @@ class Coordinator:
                 ident = valid_id(time.time_ns() // 1000)
             for offset in range(32 if auto_id else 1):
                 candidate = valid_id(ident + offset)
-                shard = shard_for(candidate, self.cfg.shard_strategy)
-                found, _ = self.read_shard(shard, "/get", {"id": candidate, "rev": head})
-                if not found["rows"]:
+                previous_row = self.read_record(candidate, head)
+                if previous_row is None:
                     ident = candidate
                     break
-            exists = bool(found["rows"])
             if method == "POST":
-                check(not exists, "该 ID 已存在", 409)
+                check(previous_row is None, "该 ID 已存在", 409)
             else:
-                check(exists, "记录不存在", 404)
+                check(previous_row is not None, "记录不存在", 404)
             row["id"] = ident
             if merge_metadata:
-                row["metadata"] = {**found["rows"][0]["metadata"], **row["metadata"]}
+                row["metadata"] = {**previous_row["metadata"], **row["metadata"]}
                 check(len(encode(row["metadata"])) <= 16384, "元数据须为不超过 16 KB 的 JSON 对象")
             rev = head + 1
             with database(self.path) as db:
@@ -303,7 +341,12 @@ class Coordinator:
                 state.update(online=True, applied=applied, ready=applied >= head, pid=health["pid"])
                 if state["ready"]:
                     for key, shard in (("primary", n), ("replica", 1 - n)):
-                        state[key] = self.call(n, "/counts", {"shard": shard, "rev": head})["count"]
+                        counts = self.call(n, "/counts", {"shard": shard, "rev": head,
+                                                        "count_collections": self.cfg.papers})
+                        state[key] = counts["count"]
+                        if self.cfg.papers:
+                            state["figure_" + key] = counts["figures"]
+                            state[key] -= counts["figures"]
             except Problem:
                 state.update(online=False, ready=False)
             return state
@@ -312,7 +355,7 @@ class Coordinator:
         ready = [n for n in nodes if n["ready"]]
         with database(self.path) as db:
             pending = db.execute("SELECT COUNT(*) FROM journal WHERE committed=0").fetchone()[0]
-        return {
+        result = {
             "nodes": nodes,
             "dimension": self.cfg.dim,
             "shard_strategy": self.cfg.shard_strategy,
@@ -321,12 +364,20 @@ class Coordinator:
             "port": self.cfg.port,
             "count": ready[0]["primary"] + ready[0]["replica"] if ready else None,
         }
+        if self.cfg.papers:
+            result["figure_count"] = ready[0]["figure_primary"] + ready[0]["figure_replica"] if ready else None
+        return result
 
     def control(self, number, action):
         n = number - 1
         with self.lock:
             if action == "stop":
-                self.call(n, "/_stop", {})
+                try:
+                    self.call(n, "/_stop", {})
+                except Problem as exc:
+                    # 连接先断开时，前端会继续轮询节点状态。
+                    if exc.status != 503:
+                        raise
             else:
                 try:
                     self.call(n, "/health")
@@ -348,15 +399,25 @@ class Coordinator:
         return {"action": action, "node": number}
 
     def handle(self, method, path, body, headers):
-        assets = {
-            "/": "news.html",
-            "/news.js": "news.js",
-            "/news.css": "news.css",
-            "/acceptance.js": "acceptance.js",
-            "/acceptance-results.json": "acceptance-results.json",
-            "/live-experiments.js": "live-experiments.js",
-            "/favicon.svg": "favicon.svg",
-        }
+        """根据请求的方法和路径选择要执行的操作。"""
+        assets = PAPER_FILES if self.papers else NEWS_FILES
+        if self.papers:
+            # 论文和图表使用同一套查询代码，集合参数决定在哪个索引里搜。
+            for resource, collection in (("papers", "paper"), ("figures", "figure")):
+                if (method, path) == ("GET", f"/api/{resource}/catalog"):
+                    return self.papers.catalog(collection)
+                if (method, path) == ("POST", f"/api/{resource}/search"):
+                    return self.papers.search(body, collection)
+            if method == "GET" and path.startswith("/figures/"):
+                name = path.removeprefix("/figures/")
+                check(ASSET_NAME.fullmatch(name), "图表资源不存在", 404)
+                image = self.cfg.paper_data / "figures" / name
+                check(image.is_file(), "图表资源不存在", 404)
+                return "image/png", image.read_bytes()
+            if (method, path) == ("GET", "/api/papers/benchmark"):
+                results = ROOT / "results" / "verification.json"
+                check(results.is_file(), "请先运行论文数据集验收", 404)
+                return "application/json; charset=utf-8", results.read_bytes()
         if self.cfg.news:
             if (method, path) == ("POST", "/api/news/feed"):
                 before = valid_id(body.get("before", 9007199254740991))
@@ -395,7 +456,10 @@ class Coordinator:
             check(type(k) is int and 1 <= k <= 1000, "K 必须是 1–1000 的整数")
             options = self.search_options(body)
             rev = self.head()
-            rows, routes = self.search(vector, k, rev, options)
+            collection = body.get("collection", "paper") if self.papers else None
+            check(collection in (None, "paper", "figure") and not (self.papers and collection is None), "无效的检索集合")
+            filters = paper_filters(body, collection) if self.papers else {}
+            rows, routes = self.search(vector, k, rev, options, filters, collection=collection)
             return {
                 "rows": rows[:k],
                 "routes": routes,
@@ -405,7 +469,7 @@ class Coordinator:
             }
         if (method, path) == ("GET", "/api/records"):
             rev = self.head()
-            rows, routes = self.collect("/list", {"rev": rev})
+            rows, routes = self.collect("/list", {"rev": rev, "collection": "paper" if self.papers else None})
             return {"rows": sorted(rows, key=lambda r: r["id"]), "revision": rev, "routes": routes}
         if (method, path) == ("POST", "/api/records"):
             return self.mutate(method, body.get("id"), body, headers.get("Idempotency-Key"))
@@ -413,10 +477,9 @@ class Coordinator:
         if match:
             ident = valid_id(int(match[1]))
             if method == "GET":
-                shard = shard_for(ident, self.cfg.shard_strategy)
-                found, _ = self.read_shard(shard, "/get", {"rev": self.head(), "id": ident})
-                check(found["rows"], "记录不存在", 404)
-                return found["rows"][0]
+                record = self.read_record(ident, self.head())
+                check(record is not None, "记录不存在", 404)
+                return record
             if method in ("PUT", "DELETE"):
                 return self.mutate(method, ident, body, headers.get("Idempotency-Key"))
         match = re.fullmatch(r"/api/nodes/([12])/(start|stop)", path)

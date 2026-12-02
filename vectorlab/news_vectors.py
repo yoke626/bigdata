@@ -1,4 +1,4 @@
-"""Fit-compatible text encoding for individual news items."""
+"""给旧版新闻示例编码，沿用导入语料时保存的词表和降维参数。"""
 import hashlib
 import os
 import tempfile

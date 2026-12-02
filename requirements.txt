@@ -1,0 +1,5 @@
+numpy>=2.0,<3
+scikit-learn>=1.5,<2
+threadpoolctl>=3.5,<4
+onnxruntime>=1.21,<2
+tokenizers>=0.21,<1
