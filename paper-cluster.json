@@ -1,0 +1,11 @@
+{
+  "coordinator": 8310,
+  "nodes": [8311, 8312],
+  "dimension": 384,
+  "shard_strategy": "parity",
+  "timeout_seconds": 5,
+  "data_directory": "runtime-papers",
+  "papers": true,
+  "paper_data": "data",
+  "paper_model": "models/e5-small"
+}

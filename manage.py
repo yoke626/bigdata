@@ -1,4 +1,4 @@
-"""Start, inspect or stop a local three-process Vector Atlas cluster."""
+"""命令行入口。用 start、status、stop 管理三个本机服务。"""
 
 import argparse
 import sys
@@ -7,8 +7,39 @@ import time
 from vectorlab.common import DEFAULT_CONFIG, Config, Handler, Problem, Server, rpc
 
 
+def serve(cfg, role, port):
+    """子进程从这里开始运行。协调节点和数据节点使用同一个 HTTP 外壳。"""
+    with Server(("127.0.0.1", port), Handler) as server:
+        server.cfg, server.role = cfg, role
+        server.internal = role != "coordinator"
+        if server.internal:
+            from vectorlab.storage import DataNode
+
+            server.app = DataNode(cfg, int(role[-1]) - 1)
+        else:
+            from vectorlab.coordinator import Coordinator
+
+            server.app = Coordinator(cfg)
+        try:
+            server.serve_forever(poll_interval=0.1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if not server.internal:
+                server.app.close()
+
+
+def is_running(cfg, role, port):
+    """确认端口上运行的是本集群的指定角色。"""
+    try:
+        identity = rpc(port, "/_identity", token=cfg.token, timeout=0.5)
+        return identity.get("role") == role
+    except Problem:
+        return False
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("command", choices=["start", "stop", "status", "serve"])
     parser.add_argument("role", choices=["node1", "node2", "coordinator"], nargs="?")
@@ -18,62 +49,51 @@ def main():
     if (cfg.news and args.command in ("start", "serve") and
             not (cfg.folder / "news.jsonl").exists() and not (cfg.folder / "coordinator.db").exists()):
         sys.exit("Prepare the corpus first: python prepare_news.py --config " + str(cfg.path))
+    if cfg.papers and args.command == "start" and not all(
+        (cfg.paper_data / name).is_file() for name in ("papers.jsonl", "vectors.npy", "encoding.json")
+    ):
+        sys.exit("论文向量文件未就绪，请先运行 prepare_papers.py")
 
     if args.command == "serve":
         if not args.role:
             parser.error("serve requires a role")
-        with Server(("127.0.0.1", roles[args.role]), Handler) as server:
-            server.cfg, server.role = cfg, args.role
-            server.internal = args.role != "coordinator"
-            if server.internal:
-                from vectorlab.storage import DataNode
-
-                server.app = DataNode(cfg, int(args.role[-1]) - 1)
-            else:
-                from vectorlab.coordinator import Coordinator
-
-                server.app = Coordinator(cfg)
-            try:
-                server.serve_forever(poll_interval=0.1)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                if not server.internal:
-                    server.app.close()
+        serve(cfg, args.role, roles[args.role])
         return
 
+    # 启动时先开数据节点。停止时先关协调节点，停止接收新查询和写入。
     items = list(roles.items()) if not args.role else [(args.role, roles[args.role])]
     if args.command == "stop":
         items.reverse()
     for role, port in items:
 
-        def identity():
-            try:
-                return rpc(port, "/_identity", token=cfg.token, timeout=0.5).get("role")
-            except Problem:
-                return None
-
-        running = identity() == role
+        running = is_running(cfg, role, port)
         if args.command == "status":
             print(f"{role:<12} {port}  {'online' if running else 'offline'}")
         elif args.command == "start" and not running:
             proc = cfg.launch(role)
             for _ in range(60):
                 time.sleep(0.1)
-                if identity() == role:
+                if is_running(cfg, role, port):
+                    print(f"Started {role} on {port}")
                     break
                 if proc.poll() is not None:
-                    break
-            if identity() != role:
-                sys.exit(f"Failed to start {role}. See {cfg.folder / (role + '.log')}")
-            print(f"Started {role} on {port}")
+                    sys.exit(f"{role} 提前退出，请查看 {cfg.folder / (role + '.log')}")
+            else:
+                sys.exit(f"{role} 启动超时，请查看 {cfg.folder / (role + '.log')}")
         elif args.command == "stop" and running:
-            rpc(port, "/_stop", {}, token=cfg.token)
+            try:
+                rpc(port, "/_stop", {}, token=cfg.token)
+            except Problem as exc:
+                # 停机时连接可能先断开，下面继续确认进程状态。
+                if exc.status != 503:
+                    sys.exit(str(exc))
             for _ in range(60):
                 time.sleep(0.1)
-                if identity() != role:
+                if not is_running(cfg, role, port):
+                    print(f"Stopped {role}")
                     break
-            print(f"Stopped {role}")
+            else:
+                sys.exit(f"{role} 停止超时，请查看 {cfg.folder / (role + '.log')}")
     if args.command == "start" and (not args.role or args.role == "coordinator"):
         print(f"Vector Atlas: http://127.0.0.1:{cfg.port}/")
 

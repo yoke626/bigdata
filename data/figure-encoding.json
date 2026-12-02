@@ -1,0 +1,27 @@
+{
+  "figures_sha256": "41777eaa4d0f8ae92cec0057a2c3759a410ab2f60b1370e4abf01c2bfb4d9fa0",
+  "vectors_sha256": "4cfa2466f23545dd5cb3cd6a353c5ed074cc6f0a159dace338aa79972d4cae03",
+  "pdf_sha256": {
+    "odinann": "b454ea35324598beb91ba92eed9d5362fbc2925b74a0eb3611c1420eb0b62f55",
+    "flash3": "3d05ca102802e6b8ebbae5181efe777b7d258cd75e2fe9cca209efd2f5e6c6cb",
+    "qlora": "33a4e757c19d6ea8d3cca8958fce8fe405e290272e135c99ee66065c775d5bd1",
+    "dust3r": "400fea3f874aed6a9570a0651a701c2a3c635dcfbc2159348e04e83013a0099a",
+    "sam": "c6ca524e47200c3e542587ca76ac1dbc89cc67340f948c819250d16fdbd90cfb",
+    "videomme": "81272de466da51ca55471ef58522fa5911fb802fba843780d8253d27fc0aeaa2",
+    "memoryr1": "35f4f543501f2e2d1c8cc95503bae81a31b87c550e84c8977380b5ad3985a80e"
+  },
+  "shape": [
+    54,
+    384
+  ],
+  "papers": 7,
+  "types": {
+    "figure": 34,
+    "table": 20
+  },
+  "context": {
+    "explicit_reference": 52,
+    "nearby_experiment": 2
+  },
+  "encoder": "multilingual-e5-small quantized 384-dimensional"
+}
