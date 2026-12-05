@@ -2,36 +2,14 @@
 
 const byId = (name) => document.getElementById(name);
 const queryInput = byId("query");
-// 保存当前检索的种类，以及需要在节点切换后重新执行的查询。
+// 节点切换后使用同一问题重查，便于对比切换前后的路由。
 let searchBusy = false;
 let clusterBusy = false;
 let lastSearch = null;
-let collection = "paper";
-
-const views = {
-  paper: {
-    path: "papers", title: "从问题出发，找到论文",
-    intro: "用中文或英文描述研究问题，检索相关论文的标题与摘要。",
-    submit: "搜索论文", noun: "论文",
-    placeholder: "例如，参数高效微调（PEFT、LoRA）怎样降低训练开销？",
-    examples: [
-      ["大模型微调", "参数高效微调 PEFT、LoRA 和 adapters 怎样降低大语言模型的训练开销？"],
-      ["扩散模型", "Which papers use diffusion models for image or video generation?"],
-      ["向量索引", "How do vector indexes handle continuous updates and filtered queries?"]
-    ],
-  },
-  figure: {
-    path: "figures", title: "找到论文里的实验图表",
-    intro: "用图注和实验说明做检索，点开原图、原表或对应的 PDF 页。",
-    submit: "搜索图表", noun: "实验图表",
-    placeholder: "例如，向量索引持续写入时，查询延迟如何变化？",
-    examples: [
-      ["SSD 向量索引", "SSD 向量索引持续写入时的查询延迟，OdinANN 在 SIFT100M 上的表现"],
-      ["H100 性能", "FlashAttention-3 在 H100 上的 FP16 BF16 前向速度与序列长度"],
-      ["记忆消融", "Memory-R1 消融实验：移除 Memory Manager 和 Answer Agent 的影响"]
-    ],
-  },
-};
+let clusterState = null;
+let latestRoute = null;
+let clusterRequest = 0;
+let topology = null;
 
 function element(tag, className, value) {
   const node = document.createElement(tag);
@@ -63,6 +41,8 @@ function clearResults() {
   byId("routes").replaceChildren();
   byId("route-empty").hidden = false;
   byId("recall").textContent = "";
+  latestRoute = null;
+  showCluster();
 }
 
 function externalLink(label, url) {
@@ -75,54 +55,38 @@ function externalLink(label, url) {
   return link;
 }
 
-function figureCard(figure, distance) {
-  const article = element("article", "paper figure-card");
-  const label = `${figure.figure_type === "table" ? "表" : "图"} ${figure.number}`;
-  const head = element("div", "paper-head");
-  head.append(element("span", "venue", label), element("span", "", `PDF 第 ${figure.page} 页`),
-    element("span", "", `${figure.venue} · ${figure.year}`),
-    element("span", "", `相似度 ${(1 - distance).toFixed(3)}`));
-  const title = element("h3", "paper-title");
-  title.append(externalLink(figure.title, figure.url));
-  article.append(head, title);
-  const actions = element("div", "figure-actions");
-  if (typeof figure.image === "string" && /^[a-z0-9-]+\.png$/.test(figure.image)) {
-    const url = `/figures/${figure.image}`;
-    const preview = element("a", "figure-preview");
-    preview.href = url;
-    preview.target = "_blank";
-    preview.rel = "noopener";
-    preview.setAttribute("aria-label", `打开${label}的原始裁图`);
-    const img = document.createElement("img");
-    img.alt = `${label}，${figure.title}`;
-    img.loading = "lazy";
-    img.src = url;
-    preview.append(img);
-    article.append(preview);
-    const original = element("a", "", `${figure.figure_type === "table" ? "查看原表" : "查看原图"} ↗`);
-    original.href = url;
-    original.target = "_blank";
-    original.rel = "noopener";
-    actions.append(original);
+function appendAbstract(card, text, excerpt) {
+  const abstract = typeof text === "string" ? text : "";
+  const full = element("p", "", abstract || "暂无摘要");
+  if (excerpt) {
+    const range = excerpt.first_sentence === excerpt.last_sentence
+      ? excerpt.first_sentence : `${excerpt.first_sentence}–${excerpt.last_sentence}`;
+    const quote = element("blockquote", "abstract-excerpt");
+    quote.append(
+      element("div", "excerpt-label", `摘要摘录 · 第 ${range} 句`),
+      element("p", "", excerpt.text + (excerpt.truncated ? "…" : ""))
+    );
+    card.append(quote);
+
+    // API 用 Unicode 字符位置标注原句，避免特殊字符让高亮偏移。
+    const characters = Array.from(abstract);
+    full.replaceChildren(
+      characters.slice(0, excerpt.start).join(""),
+      element("mark", "", excerpt.text),
+      characters.slice(excerpt.end).join("")
+    );
   }
-  actions.append(externalLink(`跳到 PDF 第 ${figure.page} 页 ↗`, figure.pdf_url));
-  const context = element("details", "figure-context");
-  context.append(element("summary", "", `查看实验说明 · PDF 第 ${figure.context_page} 页`),
-    element("p", "", figure.context));
-  article.append(element("p", "figure-caption", figure.caption), actions, context);
-  return article;
+  const details = element("details", "");
+  details.append(element("summary", "", "查看完整摘要"), full);
+  card.append(details);
 }
 
 function showResult(result, sent) {
   const list = byId("results");
   list.replaceChildren();
   byId("timing").textContent = `${result.rows.length} 条 · 检索 ${result.search_ms} ms · 编码 ${result.encoding_ms} ms`;
-  if (!result.rows.length) message(`没有符合条件的${views[sent.collection].noun}。可以放宽筛选条件。`);
-  for (const { metadata: paper, distance } of result.rows) {
-    if (sent.collection === "figure") {
-      list.append(figureCard(paper, distance));
-      continue;
-    }
+  if (!result.rows.length) message("没有符合条件的论文。可以放宽筛选条件。");
+  for (const { metadata: paper, distance, excerpt } of result.rows) {
     const article = element("article", "paper");
     const head = element("div", "paper-head");
     head.append(element("span", "venue", paper.venue || "论文"),
@@ -135,9 +99,8 @@ function showResult(result, sent) {
     title.append(externalLink(paper.title || "未命名论文", paper.url));
     const authors = Array.isArray(paper.authors) ? paper.authors : [];
     const names = authors.slice(0, 6).join(" · ") + (authors.length > 6 ? " 等" : "");
-    const abstract = document.createElement("details");
-    abstract.append(element("summary", "", "查看摘要"), element("p", "", paper.abstract || "暂无摘要"));
-    article.append(head, title, element("p", "authors", names), abstract);
+    article.append(head, title, element("p", "authors", names));
+    appendAbstract(article, paper.abstract, excerpt);
     list.append(article);
   }
   const routes = byId("routes");
@@ -153,6 +116,8 @@ function showResult(result, sent) {
   const verify = result.verification;
   byId("recall").textContent = verify?.recall == null ? "" : `Recall@5 ${(100 * verify.recall).toFixed(0)}%`;
   byId("results").dataset.revision = result.revision;
+  latestRoute = { revision: result.revision, routes: result.routes };
+  showCluster();
 }
 
 async function search(sent) {
@@ -163,70 +128,114 @@ async function search(sent) {
   message("正在编码查询并检索两个分片…");
   clearResults();
   try {
-    const { collection: type, ...body } = sent;
-    const result = await api(`/api/${views[type].path}/search`, body);
-    // 如果用户已切到另一类检索，就丢弃这次迟到的结果。
-    if (type !== collection) return;
+    const result = await api("/api/papers/search", sent);
     lastSearch = sent;
     message("");
     showResult(result, sent);
   } catch (error) {
-    if (sent.collection === collection) message(error.message, true);
+    message(error.message, true);
   } finally {
     byId("submit").disabled = false;
-    submitLabel();
+    byId("submit").textContent = "搜索论文 ↗";
     searchBusy = false;
   }
 }
 
+const copyLabels = {
+  ready: "就绪", standby: "待命", active: "本次读取", takeover: "接管读取", sync: "正在同步", offline: "不可用",
+};
+
+function showCluster() {
+  if (!clusterState) return;
+  const { port, revision, nodes } = clusterState;
+  // 只把成功查询实际返回的路由连到当前仍可读的分片副本。
+  const routes = latestRoute?.revision === revision
+    ? latestRoute.routes.filter((route) => nodes.some((node) => node.node === route.node && node.ready))
+    : [];
+  const pane = byId("node-list");
+  const signature = JSON.stringify([port, nodes, clusterBusy, routes]);
+  if (pane.dataset.signature === signature) return;
+  pane.dataset.signature = signature;
+  pane.replaceChildren();
+  const coordinator = element("div", "node-line");
+  coordinator.append(element("strong", "", "协调节点"), element("span", "node-data", `:${port} · 在线`));
+  pane.append(coordinator);
+
+  const topologyNodes = nodes.map((node) => {
+    const group = element("div", "node-group");
+    const row = element("div", "node-line");
+    const label = element("div", "node-info");
+    label.append(element("span", node.ready ? "dot online" : "dot"),
+      element("strong", "", `数据节点 ${node.node}`));
+    const info = node.ready ? `在线 · v${node.applied}` : node.online ? "正在同步" : "离线";
+    const action = node.online ? "stop" : "start";
+    const button = element("button", "node-button", action === "stop" ? "停止" : "恢复");
+    button.type = "button";
+    button.setAttribute("aria-label", `${button.textContent}数据节点 ${node.node}`);
+    button.disabled = clusterBusy;
+    button.onclick = () => controlNode(node.node, action);
+    row.append(label, element("span", "node-data", info), button);
+
+    const grid = element("div", "shard-copies");
+    const copies = [0, 1].map((shard) => {
+      const replica = shard !== node.shard;
+      const serves = routes.some((route) => route.node === node.node && route.shard === shard);
+      const state = !node.online ? "offline" : !node.ready ? "sync"
+        : serves ? (replica ? "takeover" : "active") : replica ? "standby" : "ready";
+      const copy = element("div", "shard-copy");
+      copy.dataset.state = state;
+      copy.dataset.shard = shard;
+      const count = node[replica ? "replica" : "primary"];
+      const countLabel = Number.isInteger(count) && node.ready ? ` · ${count.toLocaleString("zh-CN")} 条` : "";
+      copy.append(element("strong", "", `分片 ${shard} · ${replica ? "副本" : "主分片"}`),
+        element("span", "", copyLabels[state] + countLabel));
+      grid.append(copy);
+      return { shard, state };
+    });
+    group.dataset.node = node.node;
+    group.append(row, grid);
+    pane.append(group);
+    return { id: node.node, health: node.ready ? "active" : node.online ? "sync" : "offline", copies };
+  });
+  topology?.update(topologyNodes, routes);
+}
+
 async function refreshCluster() {
+  const request = ++clusterRequest;
+  const badge = byId("header-status");
   try {
     const state = await api("/api/status");
+    if (request !== clusterRequest) return;
+    clusterState = state;
     const up = state.nodes.filter((node) => node.ready).length;
-    const badge = byId("header-status");
     badge.dataset.online = up === 2;
     badge.replaceChildren(document.createElement("i"), document.createTextNode(`${up}/2 数据节点可读`));
     byId("revision").textContent = `提交版本 ${state.revision}`;
-    const pane = byId("node-list");
-    const signature = JSON.stringify([state.port, state.nodes, clusterBusy, collection]);
-    if (pane.dataset.signature === signature) return;
-    pane.dataset.signature = signature;
-    pane.replaceChildren();
-    const coordinator = element("div", "node-line");
-    coordinator.append(element("strong", "", "协调节点"), element("span", "node-data", `:${state.port} · 在线`));
-    pane.append(coordinator);
-    for (const stateNode of state.nodes) {
-      const row = element("div", "node-line");
-      const label = element("div", "node-info");
-      label.append(element("span", stateNode.ready ? "dot online" : "dot"),
-        element("strong", "", `数据节点 ${stateNode.node}`));
-      const count = collection === "figure" ? stateNode.figure_primary : stateNode.primary;
-      const info = stateNode.ready ? `分片 ${stateNode.shard} · ${count ?? 0} 主记录` : (stateNode.online ? "正在同步" : "离线");
-      const action = stateNode.online ? "stop" : "start";
-      const button = element("button", "node-button", action === "stop" ? "停止" : "恢复");
-      button.type = "button";
-      button.setAttribute("aria-label", `${button.textContent}数据节点 ${stateNode.node}`);
-      button.disabled = clusterBusy;
-      button.onclick = () => controlNode(stateNode.node, action);
-      row.append(label, element("span", "node-data", info), button);
-      pane.append(row);
-    }
+    showCluster();
   } catch (error) {
-    byId("header-status").textContent = "协调节点未连接";
-    byId("header-status").dataset.online = "false";
+    if (request !== clusterRequest) return;
+    clusterState = null;
+    badge.textContent = "协调节点未连接";
+    badge.dataset.online = "false";
+    byId("revision").textContent = "状态未知";
+    const pane = byId("node-list");
+    delete pane.dataset.signature;
+    pane.replaceChildren(element("p", "route-note", "暂时无法读取集群状态。"));
+    topology?.update([], []);
   }
 }
 
 async function controlNode(number, action) {
   if (clusterBusy) return;
   clusterBusy = true;
-  document.querySelectorAll(".node-button").forEach((button) => { button.disabled = true; });
+  byId("node-list").querySelectorAll(".node-button").forEach((button) => { button.disabled = true; });
   const note = byId("node-message");
   note.textContent = action === "stop" ? "正在停止节点…" : "正在恢复节点…";
   try {
     await api(`/api/nodes/${number}/${action}`, {});
     await new Promise((resolve) => setTimeout(resolve, 320));
     note.textContent = `已提交${action === "stop" ? "停机" : "恢复"}操作。`;
+    await refreshCluster();
     // 保留原问题，重查一次才能在同一查询上看到新路由。
     if (lastSearch) await search(lastSearch);
   } catch (error) {
@@ -238,21 +247,18 @@ async function controlNode(number, action) {
   }
 }
 
-async function loadCatalog(type) {
+async function loadCatalog() {
   try {
-    const path = `/api/${views[type].path}/catalog`;
+    const path = "/api/papers/catalog";
     let catalog = await api(path);
-    for (let i = 0; !catalog.count && i < 10 && type === collection; i += 1) {
+    for (let i = 0; !catalog.count && i < 10; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       catalog = await api(path);
     }
-    if (type !== collection) return;
     const years = catalog.years;
-    if (type === "figure") {
-      byId("collection").textContent = catalog.count ? `实验图表库 · ${catalog.count} 项 · ${catalog.source_count} 篇论文` : "实验图表库 · 暂无图表";
-    } else {
-      byId("collection").textContent = years.length ? `CCF-A 论文库 · ${catalog.count.toLocaleString("zh-CN")} 篇 · ${years.at(-1)}–${years[0]}` : "CCF-A 论文库 · 同步中";
-    }
+    byId("collection").textContent = years.length
+      ? `CCF-A 论文库 · ${catalog.count.toLocaleString("zh-CN")} 篇 · ${years.at(-1)}–${years[0]}`
+      : "CCF-A 论文库 · 同步中";
     for (const [id, values] of Object.entries({
       venue: Object.keys(catalog.venues), year: years, field: catalog.fields
     })) {
@@ -267,44 +273,8 @@ async function loadCatalog(type) {
       if (values.some((value) => String(value) === previous)) select.value = previous;
     }
   } catch (error) {
-    if (type === collection) message(error.message, true);
+    message(error.message, true);
   }
-}
-
-function submitLabel() {
-  byId("submit").textContent = `${views[collection].submit} ↗`;
-}
-
-function showCollection(type) {
-  collection = type;
-  const view = views[type];
-  byId("hero-title").textContent = view.title;
-  byId("intro").textContent = view.intro;
-  byId("collection").textContent = type === "figure" ? "实验图表库" : "CCF-A 论文库";
-  queryInput.placeholder = view.placeholder;
-  submitLabel();
-  byId("results-heading").textContent = type === "figure" ? "图表检索结果" : "检索结果";
-  byId("figure-type-label").hidden = type !== "figure";
-  byId("figure_type").value = "";
-  clearResults();
-  lastSearch = null;
-  message(`输入一个问题，查看最相似的 5 ${type === "figure" ? "项实验图表" : "篇论文"}。`);
-  for (const id of ["year", "venue", "field"]) {
-    const select = byId(id);
-    select.options.length = 1;
-  }
-  for (const item of document.querySelectorAll("[data-collection]")) {
-    if (item.tagName === "BUTTON") item.setAttribute("aria-pressed", String(item.dataset.collection === type));
-    else if (item.dataset.collection === type) item.setAttribute("aria-current", "true");
-    else item.removeAttribute("aria-current");
-  }
-  const buttons = Array.from(document.querySelectorAll("[data-query]"));
-  view.examples.forEach(([label, text], i) => {
-    buttons[i].textContent = label;
-    buttons[i].dataset.query = text;
-  });
-  loadCatalog(type);
-  refreshCluster();
 }
 
 async function loadBench() {
@@ -343,13 +313,12 @@ byId("search-form").addEventListener("submit", (event) => {
     return;
   }
   const filters = {};
-  const keys = collection === "figure" ? ["venue", "year", "field", "figure_type"] : ["venue", "year", "field"];
-  for (const key of keys) {
+  for (const key of ["venue", "year", "field"]) {
     const value = byId(key).value;
     if (value) filters[key] = key === "year" ? Number(value) : value;
   }
   const mode = byId("mode").value;
-  search({ collection, query, filters, mode, nprobe: Number(byId("nprobe").value), verify: true });
+  search({ query, filters, mode, nprobe: Number(byId("nprobe").value), verify: true, include_excerpts: true });
 });
 
 document.querySelectorAll("[data-query]").forEach((button) => {
@@ -360,22 +329,14 @@ document.querySelectorAll("[data-query]").forEach((button) => {
 });
 byId("mode").onchange = () => { byId("probe-label").hidden = byId("mode").value !== "ivf"; };
 
-document.querySelectorAll("[data-collection]").forEach((button) => {
-  button.onclick = (event) => {
-    event.preventDefault();
-    const type = button.dataset.collection;
-    if (type !== collection) {
-      history.pushState(null, "", type === "figure" ? "#figures" : "#search");
-      showCollection(type);
-    }
-    if (button.tagName === "A") byId("search").scrollIntoView();
-  };
+loadCatalog();
+refreshCluster();
+import("/topology.js").then(({ mountTopology }) => {
+  topology = mountTopology(byId("cluster-topology"));
+  delete byId("node-list").dataset.signature;
+  showCluster();
+}).catch(() => {
+  // 浏览器无法启用 WebGL 时，仍可用下面的分片状态和启停按钮。
 });
-window.addEventListener("hashchange", () => {
-  if (!["#search", "#figures", ""].includes(location.hash)) return;
-  const type = location.hash === "#figures" ? "figure" : "paper";
-  if (type !== collection) showCollection(type);
-});
-showCollection(location.hash === "#figures" ? "figure" : "paper");
 loadBench();
 setInterval(() => { if (!clusterBusy) refreshCluster(); }, 2500);

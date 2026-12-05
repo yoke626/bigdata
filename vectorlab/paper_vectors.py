@@ -5,7 +5,7 @@ import numpy as np
 
 
 class PaperEncoder:
-    """论文、图表和查询共用 E5 模型，输出的向量才能相互比较。"""
+    """论文、摘要原句和查询共用 E5 模型，输出的向量才能相互比较。"""
     dimension = 384
 
     def __init__(self, folder: Path):

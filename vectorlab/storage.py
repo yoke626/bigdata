@@ -23,6 +23,7 @@ class DataNode:
     def __init__(self, cfg, index):
         self.index = index
         self.strategy = cfg.shard_strategy
+        self.papers = cfg.papers
         self.path = cfg.folder / f"node-{index + 1}.db"
         self.search_lock = Lock()
         self.search_cache = {}
@@ -36,15 +37,14 @@ class DataNode:
             db.execute("INSERT OR IGNORE INTO progress VALUES (1,0)")
 
     def search_view(self, db, query, params, body):
-        """同一分片和集合的查询共用一份快照，减少重复读库和建索引。"""
-        revision, shard = params[:2]
-        key = (shard, body.get("collection"))
+        """同一分片的查询共用一份快照，减少重复读库和建索引。"""
+        revision, shard = params
         with self.search_lock:
             latest, rows, index, matrix, norms = self.search_cache.get(
-                key, (-1, None, None, None, None))
+                shard, (-1, None, None, None, None))
             if revision != latest:
                 rows = read_rows(db, query + " ORDER BY v.id", params)
-                if body.get("collection") is None:
+                if not self.papers:
                     for row in rows:
                         row["norm"] = math.hypot(*row["vector"])
                 matrix, norms = matrix_of(rows)
@@ -52,7 +52,7 @@ class DataNode:
             if body.get("mode") == "ivf" and rows and index is None:
                 index = InvertedFile(matrix)
             if revision >= latest:
-                self.search_cache[key] = (revision, rows, index, matrix, norms)
+                self.search_cache[shard] = (revision, rows, index, matrix, norms)
         return rows, index, matrix, norms
 
     def handle(self, method, path, body, headers):
@@ -107,18 +107,10 @@ class DataNode:
                 + " GROUP BY id) SELECT v.id, v.vector, v.metadata FROM versions v "
                 "JOIN latest USING(id,rev) WHERE v.vector IS NOT NULL"
             )
-            collection = body.get("collection")
-            if collection is not None:
-                # 早期论文没有集合字段，按论文处理。这样旧数据可以直接继续使用。
-                operator = "=" if collection == "figure" else "!="
-                query += f" AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') {operator} 'figure'"
+            if self.papers and path != "/get":
+                # 旧图表保留在存储中，单条内部读还要用它防止 ID 碰撞。
+                query += " AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') != 'figure'"
             if path == "/counts":
-                if body.get("count_collections"):
-                    count, figures = db.execute(
-                        "SELECT COUNT(*), COUNT(CASE WHEN json_extract(metadata, '$.atlas_collection')"
-                        " = 'figure' THEN 1 END) FROM (" + query + ")", params,
-                    ).fetchone()
-                    return {"count": count, "figures": figures}
                 return {
                     "count": db.execute("SELECT COUNT(*) FROM (" + query + ")", params).fetchone()[
                         0
@@ -150,8 +142,8 @@ class DataNode:
             rows = [rows[position] for position in positions]
             matrix, norms = matrix[positions], norms[positions]
         stats["scanned"] = len(rows)
-        if collection is None:
-            ranked = top_k(rows, target, body["k"], query_unit)
-        else:
+        if self.papers:
             ranked = top_k_matrix(rows, target, body["k"], query_unit, matrix=matrix, norms=norms)
+        else:
+            ranked = top_k(rows, target, body["k"], query_unit)
         return {"rows": ranked, "search": stats}

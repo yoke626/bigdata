@@ -11,7 +11,7 @@
   <header class="bar">
     <div class="wrap bar-inner">
       <a class="brand" href="/" aria-label="Vector Atlas 首页"><span class="mark" aria-hidden="true"></span>Vector Atlas</a>
-      <nav aria-label="页面导航"><a href="#search" data-collection="paper">论文检索</a><a href="#figures" data-collection="figure">实验图表</a><a href="#verification">系统验证</a></nav>
+      <nav aria-label="页面导航"><a href="#search">论文检索</a><a href="#verification">系统验证</a></nav>
       <span id="header-status" class="connection"><i></i>连接集群</span>
     </div>
   </header>
@@ -20,10 +20,6 @@
       <p id="collection" class="collection">CCF-A 论文库</p>
       <h1 id="hero-title">从问题出发，找到论文</h1>
       <p id="intro" class="intro">用中文或英文描述研究问题，检索相关论文的标题与摘要。</p>
-      <div class="search-types" role="group" aria-label="检索内容">
-        <button type="button" data-collection="paper" aria-pressed="true">搜论文</button>
-        <button type="button" data-collection="figure" aria-pressed="false">搜实验图表</button>
-      </div>
       <form id="search-form" class="search-form">
         <label class="visually-hidden" for="query">检索问题</label>
         <div class="query-wrap">
@@ -40,7 +36,6 @@
           <label>研究方向<select id="field"><option value="">全部方向</option></select></label>
           <label>会议或期刊<select id="venue"><option value="">全部来源</option></select></label>
           <label>发表年份<select id="year"><option value="">全部年份</option></select></label>
-          <label id="figure-type-label" hidden>图表类型<select id="figure_type"><option value="">全部图表</option><option value="figure">实验图</option><option value="table">实验表</option></select></label>
           <label>检索模式<select id="mode"><option value="exact">分布式精确</option><option value="ivf">IVF 近似</option></select></label>
           <label id="probe-label" hidden>探测簇数<select id="nprobe"><option>1</option><option selected>4</option><option>8</option><option>16</option><option>32</option></select></label>
         </div>
@@ -54,9 +49,25 @@
       </section>
       <aside id="verification" aria-labelledby="verification-heading">
         <div class="section-head"><h2 id="verification-heading">系统验证</h2><span class="live">实时</span></div>
-        <section class="panel" aria-label="集群拓扑">
-          <div class="cluster-title"><strong>本机集群</strong><span id="revision">等待同步</span></div>
-          <div id="node-list"></div>
+        <section class="panel" aria-labelledby="cluster-title">
+          <div class="cluster-title"><h3 id="cluster-title">节点与分片</h3><span id="revision">等待同步</span></div>
+          <div id="cluster-topology" class="topology-view" hidden>
+            <canvas role="img" aria-label="协调节点与两个数据节点的三维拓扑。下方列出各个分片的实际状态。"></canvas>
+            <div class="topology-labels" aria-hidden="true">
+              <span data-object="router">协调节点</span>
+              <span data-object="node-1">节点 1</span>
+              <span data-object="node-2">节点 2</span>
+              <span data-object="1-0">0 · 主</span>
+              <span data-object="1-1">1 · 副</span>
+              <span data-object="2-0">0 · 副</span>
+              <span data-object="2-1">1 · 主</span>
+            </div>
+            <div class="topology-orbit" role="group" aria-label="旋转三维拓扑">
+              <button type="button" class="node-button" data-turn="-1" aria-label="向左旋转">↶</button>
+              <button type="button" class="node-button" data-turn="1" aria-label="向右旋转">↷</button>
+            </div>
+          </div>
+          <div id="node-list"><p class="route-note">正在读取节点状态…</p></div>
           <p id="node-message" class="route-note" role="status"></p>
         </section>
         <section class="panel" aria-labelledby="route-title">

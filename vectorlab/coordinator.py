@@ -14,10 +14,15 @@ from .common import ROOT, Problem, check, database, encode, news_k, rpc, shard_f
 from .experiments import NewsExperiments
 from .ivf import DEFAULT_PROBES, MAX_CLUSTERS
 from .news_vectors import NewsEncoder
-from .papers import ASSET_NAME, PaperSearch, collection_of, matches_filters, paper_filters, seed_figures, seed_papers
+from .papers import PaperSearch, is_paper, matches_filters, paper_filters, seed_papers
 from .ranking import top_k, top_k_matrix, unit_vector
 
-PAPER_FILES = {"/": "papers.html", "/papers.js": "papers.js", "/papers.css": "papers.css"}
+PAPER_FILES = {
+    "/": "papers.html", "/papers.js": "papers.js", "/papers.css": "papers.css",
+    "/topology.js": "topology.js",
+    "/vendor/three/three.module.min.js": "vendor/three/three.module.min.js",
+    "/vendor/three/three.core.min.js": "vendor/three/three.core.min.js",
+}
 NEWS_FILES = {
     "/": "news.html",
     "/news.js": "news.js",
@@ -56,11 +61,8 @@ class Coordinator:
                         # 新闻语料准备程序已把每条记录写成一行 JSON。
                         rows = "[" + ",".join(line.strip() for line in batch) + "]"
                         db.execute("INSERT INTO journal(rows,digest,committed) VALUES (?,'',0)", (rows,))
-            if cfg.papers:
-                # 首次启动导入论文。图表可能后续加入，导入函数会判断清单是否已处理。
-                if not db.execute("SELECT 1 FROM journal LIMIT 1").fetchone():
-                    seed_papers(db, cfg)
-                seed_figures(db, cfg)
+            if cfg.papers and not db.execute("SELECT 1 FROM journal LIMIT 1").fetchone():
+                seed_papers(db, cfg)
         self.stopping = threading.Event()
         self.worker = threading.Thread(target=self.maintenance, daemon=True)
         self.worker.start()
@@ -147,16 +149,16 @@ class Coordinator:
               f"探测簇数须为 1–{MAX_CLUSTERS} 的整数")
         return {"mode": mode, "metric": metric, "nprobe": probes}
 
-    def search(self, vector, k, revision, options, filters=None, *, collection=None):
+    def search(self, vector, k, revision, options, filters=None):
         """单机模式扫描完整快照，分布式模式合并各分片的候选结果。"""
         filters = filters or {}
         if options["mode"] == "single":
             return self.local_search(self.local_view(revision), vector, k, options["metric"],
-                                     filters=filters, collection=collection)
+                                     filters=filters, papers=self.cfg.papers)
         if options["metric"] == "cosine":
             check(any(vector), "余弦距离的查询向量不能全为零")
         rows, routes = self.collect("/search", {"vector": vector, "k": k, "rev": revision,
-                                                "filters": filters, "collection": collection, **options})
+                                                "filters": filters, **options})
         # 距离一样时按 ID 排序，保证各分片结果的合并顺序稳定。
         rows.sort(key=lambda row: (row["distance"], row["id"]))
         return rows, routes
@@ -184,14 +186,14 @@ class Coordinator:
             return rows
 
     @staticmethod
-    def local_search(records, vector, k, metric, exclude=None, filters=None, collection=None):
+    def local_search(records, vector, k, metric, exclude=None, filters=None, *, papers=False):
         if metric == "cosine":
             check(any(vector), "余弦距离的查询向量不能全为零")
         unit = unit_vector(vector) if metric == "cosine" else None
         cohort = [row for ident, row in records.items() if ident != exclude
-                  and (collection is None or collection_of(row) == collection)]
+                  and (not papers or is_paper(row))]
         candidates = [row for row in cohort if matches_filters(row, filters)] if filters else cohort
-        rank = top_k if collection is None else top_k_matrix
+        rank = top_k_matrix if papers else top_k
         hits = rank(candidates, vector, k, unit)
         return hits, [{"local": True, "scanned": len(candidates), "total": len(cohort),
                        "candidates": len(hits)}]
@@ -285,6 +287,7 @@ class Coordinator:
                 isinstance(row["metadata"], dict) and len(encode(row["metadata"])) <= 16384,
                 "元数据须为不超过 16 KB 的 JSON 对象",
             )
+            check(not self.papers or is_paper(row), "当前集群仅接受论文记录")
         canonical = json.dumps([method, row], sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         check(key is None or 1 <= len(key) <= 128, "请求标识长度须为 1–128")
@@ -313,7 +316,7 @@ class Coordinator:
             if method == "POST":
                 check(previous_row is None, "该 ID 已存在", 409)
             else:
-                check(previous_row is not None, "记录不存在", 404)
+                check(previous_row is not None and (not self.papers or is_paper(previous_row)), "记录不存在", 404)
             row["id"] = ident
             if merge_metadata:
                 row["metadata"] = {**previous_row["metadata"], **row["metadata"]}
@@ -341,12 +344,7 @@ class Coordinator:
                 state.update(online=True, applied=applied, ready=applied >= head, pid=health["pid"])
                 if state["ready"]:
                     for key, shard in (("primary", n), ("replica", 1 - n)):
-                        counts = self.call(n, "/counts", {"shard": shard, "rev": head,
-                                                        "count_collections": self.cfg.papers})
-                        state[key] = counts["count"]
-                        if self.cfg.papers:
-                            state["figure_" + key] = counts["figures"]
-                            state[key] -= counts["figures"]
+                        state[key] = self.call(n, "/counts", {"shard": shard, "rev": head})["count"]
             except Problem:
                 state.update(online=False, ready=False)
             return state
@@ -355,7 +353,7 @@ class Coordinator:
         ready = [n for n in nodes if n["ready"]]
         with database(self.path) as db:
             pending = db.execute("SELECT COUNT(*) FROM journal WHERE committed=0").fetchone()[0]
-        result = {
+        return {
             "nodes": nodes,
             "dimension": self.cfg.dim,
             "shard_strategy": self.cfg.shard_strategy,
@@ -364,9 +362,6 @@ class Coordinator:
             "port": self.cfg.port,
             "count": ready[0]["primary"] + ready[0]["replica"] if ready else None,
         }
-        if self.cfg.papers:
-            result["figure_count"] = ready[0]["figure_primary"] + ready[0]["figure_replica"] if ready else None
-        return result
 
     def control(self, number, action):
         n = number - 1
@@ -402,18 +397,10 @@ class Coordinator:
         """根据请求的方法和路径选择要执行的操作。"""
         assets = PAPER_FILES if self.papers else NEWS_FILES
         if self.papers:
-            # 论文和图表使用同一套查询代码，集合参数决定在哪个索引里搜。
-            for resource, collection in (("papers", "paper"), ("figures", "figure")):
-                if (method, path) == ("GET", f"/api/{resource}/catalog"):
-                    return self.papers.catalog(collection)
-                if (method, path) == ("POST", f"/api/{resource}/search"):
-                    return self.papers.search(body, collection)
-            if method == "GET" and path.startswith("/figures/"):
-                name = path.removeprefix("/figures/")
-                check(ASSET_NAME.fullmatch(name), "图表资源不存在", 404)
-                image = self.cfg.paper_data / "figures" / name
-                check(image.is_file(), "图表资源不存在", 404)
-                return "image/png", image.read_bytes()
+            if (method, path) == ("GET", "/api/papers/catalog"):
+                return self.papers.catalog()
+            if (method, path) == ("POST", "/api/papers/search"):
+                return self.papers.search(body)
             if (method, path) == ("GET", "/api/papers/benchmark"):
                 results = ROOT / "results" / "verification.json"
                 check(results.is_file(), "请先运行论文数据集验收", 404)
@@ -456,10 +443,10 @@ class Coordinator:
             check(type(k) is int and 1 <= k <= 1000, "K 必须是 1–1000 的整数")
             options = self.search_options(body)
             rev = self.head()
-            collection = body.get("collection", "paper") if self.papers else None
-            check(collection in (None, "paper", "figure") and not (self.papers and collection is None), "无效的检索集合")
-            filters = paper_filters(body, collection) if self.papers else {}
-            rows, routes = self.search(vector, k, rev, options, filters, collection=collection)
+            if self.papers:
+                check(body.get("collection", "paper") == "paper", "仅支持论文检索")
+            filters = paper_filters(body) if self.papers else {}
+            rows, routes = self.search(vector, k, rev, options, filters)
             return {
                 "rows": rows[:k],
                 "routes": routes,
@@ -469,7 +456,7 @@ class Coordinator:
             }
         if (method, path) == ("GET", "/api/records"):
             rev = self.head()
-            rows, routes = self.collect("/list", {"rev": rev, "collection": "paper" if self.papers else None})
+            rows, routes = self.collect("/list", {"rev": rev})
             return {"rows": sorted(rows, key=lambda r: r["id"]), "revision": rev, "routes": routes}
         if (method, path) == ("POST", "/api/records"):
             return self.mutate(method, body.get("id"), body, headers.get("Idempotency-Key"))
@@ -478,7 +465,7 @@ class Coordinator:
             ident = valid_id(int(match[1]))
             if method == "GET":
                 record = self.read_record(ident, self.head())
-                check(record is not None, "记录不存在", 404)
+                check(record is not None and (not self.papers or is_paper(record)), "记录不存在", 404)
                 return record
             if method in ("PUT", "DELETE"):
                 return self.mutate(method, ident, body, headers.get("Idempotency-Key"))
