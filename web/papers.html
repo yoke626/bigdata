@@ -56,9 +56,25 @@
       </section>
       <aside id="verification" aria-labelledby="verification-heading">
         <div class="section-head"><h2 id="verification-heading">系统验证</h2><span class="live">实时</span></div>
-        <section class="panel" aria-label="集群拓扑">
-          <div class="cluster-title"><strong>本机集群</strong><span id="revision">等待同步</span></div>
-          <div id="node-list"></div>
+        <section class="panel" aria-labelledby="cluster-title">
+          <div class="cluster-title"><h3 id="cluster-title">节点与分片</h3><span id="revision">等待同步</span></div>
+          <div id="cluster-topology" class="topology-view" hidden>
+            <canvas role="img" aria-label="协调节点与两个数据节点的三维拓扑。下方列出各个分片的实际状态。"></canvas>
+            <div class="topology-labels" aria-hidden="true">
+              <span data-object="router">协调节点</span>
+              <span data-object="node-1">节点 1</span>
+              <span data-object="node-2">节点 2</span>
+              <span data-object="1-0">0 · 主</span>
+              <span data-object="1-1">1 · 副</span>
+              <span data-object="2-0">0 · 副</span>
+              <span data-object="2-1">1 · 主</span>
+            </div>
+            <div class="topology-orbit" role="group" aria-label="旋转三维拓扑">
+              <button type="button" class="node-button" data-turn="-1" aria-label="向左旋转">↶</button>
+              <button type="button" class="node-button" data-turn="1" aria-label="向右旋转">↷</button>
+            </div>
+          </div>
+          <div id="node-list"><p class="route-note">正在读取节点状态…</p></div>
           <p id="node-message" class="route-note" role="status"></p>
         </section>
         <section class="panel" aria-labelledby="route-title">

@@ -68,6 +68,24 @@ h3{font-size:14px;margin:0}
 .route-note{margin:8px 0 0}
 .route-note:empty{display:none}
 .replica{color:var(--warm);font-weight:650}
+.topology-view{position:relative;height:clamp(158px,17vw,210px);margin:0 0 9px;isolation:isolate;overflow:hidden;border-radius:9px;background:radial-gradient(ellipse at 50% 65%,#dbe9ff,#f6f9ff 78%);--topology-rack:#7e98b9;--topology-ready:#7394c7;--topology-active:#2767e7;--topology-takeover:#ad5517;--topology-standby:#a5b2c9;--topology-sync:#7663b8;--topology-offline:#b54a32}
+.topology-view canvas,.topology-labels{position:absolute;inset:0;width:100%;height:100%}
+.topology-view canvas{display:block;cursor:grab;touch-action:pan-y}
+.topology-view canvas:active{cursor:grabbing}
+.topology-labels{pointer-events:none}
+.topology-labels span{position:absolute;transform:translate(-50%,-50%);font-size:11px;line-height:1;white-space:nowrap;color:var(--ink);font-weight:700;text-shadow:0 0 3px #fff,0 0 6px #fff}
+.topology-labels [data-object^="node-"]{font-weight:650}
+.topology-orbit{position:absolute;top:5px;right:5px;display:flex;gap:4px}
+.topology-orbit button{width:27px;padding:0;font-size:15px}
+.node-group+.node-group{margin-top:7px}
+.node-group .node-line{padding-bottom:6px}
+.shard-copies{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:0 0 0 14px}
+.shard-copy{display:grid;gap:0;padding:4px 6px;border-radius:5px;background:#f4f7fc;font-size:11px;color:var(--sub)}
+.shard-copy strong{font-weight:650;color:var(--ink)}
+.shard-copy[data-state="active"]{background:#e6efff;color:var(--blue-dark)}
+.shard-copy[data-state="takeover"]{background:#fff0df;color:#844310}
+.shard-copy[data-state="offline"]{background:#fff0ec;color:#a3381f}
+.shard-copy[data-state="sync"]{background:#f0ecff;color:#5f4e91}
 .paper{padding:20px;margin-bottom:10px;overflow-wrap:anywhere}
 .paper-head{display:flex;align-items:center;gap:8px;color:var(--sub);font-size:12px;flex-wrap:wrap}
 .result-source{display:inline-block;padding:2px 7px;border-radius:5px;background:#eaf4ef;color:#215d46;font-weight:650}
@@ -86,7 +104,7 @@ h3{font-size:14px;margin:0}
 .passage-translation-label{color:var(--sub);font-weight:680;margin-right:8px}
 .paper details{font-size:13px;line-height:1.6;color:#334664}
 .paper details summary{cursor:pointer;color:var(--blue-dark);font-size:12px}
-.paper details p{margin:8px 0 0}
+.paper details p{margin:8px 0 0;white-space:pre-wrap}
 .figure-card .paper-title{font-size:17px}
 .figure-preview{display:flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px;margin-top:12px}
 .figure-preview:hover{border-color:#8fb0ee}

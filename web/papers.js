@@ -7,6 +7,10 @@ let searchBusy = false;
 let clusterBusy = false;
 let lastSearch = null;
 let collection = "paper";
+let clusterState = null;
+let latestRoute = null;
+let clusterRequest = 0;
+let topology = null;
 
 const views = {
   paper: {
@@ -65,6 +69,8 @@ function clearResults() {
   byId("routes").replaceChildren();
   byId("route-empty").hidden = false;
   byId("recall").textContent = "";
+  latestRoute = null;
+  showCluster();
 }
 
 function externalLink(label, url) {
@@ -77,8 +83,11 @@ function externalLink(label, url) {
   return link;
 }
 
-function highlightText(node, text, excerpt) {
-  const start = excerpt ? text.indexOf(excerpt) : -1;
+function highlightText(node, text, highlight) {
+  const excerpt = highlight?.text;
+  // 服务端给出 Unicode 字符偏移，先换算成 JavaScript 的字符串位置。
+  const offset = Number.isInteger(highlight?.start) ? Array.from(text).slice(0, highlight.start).join("").length : -1;
+  const start = !excerpt ? -1 : offset >= 0 && text.startsWith(excerpt, offset) ? offset : text.indexOf(excerpt);
   if (start < 0) {
     node.textContent = text;
   } else {
@@ -91,10 +100,17 @@ function highlightText(node, text, excerpt) {
 function highlightPreview(highlight) {
   const sources = { title: "标题", abstract: "摘要", caption: "图表说明", context: "实验说明" };
   const preview = element("div", "passage-preview");
-  preview.append(element("span", "passage-label", `相关原文 · ${sources[highlight.source]}`),
+  let location = sources[highlight.source];
+  if (highlight.source !== "title" && highlight.first_sentence != null) {
+    const range = highlight.first_sentence === highlight.last_sentence
+      ? highlight.first_sentence : `${highlight.first_sentence}–${highlight.last_sentence}`;
+    location += `第 ${range} 句`;
+  }
+  preview.append(element("span", "passage-label", `相关原文 · ${location}`),
     element("span", "passage-score", `片段相似度 ${highlight.similarity.toFixed(3)}`));
   const excerpt = element("p", "passage-excerpt");
   excerpt.append(element("mark", "passage-mark", highlight.text));
+  if (highlight.truncated) excerpt.append("…");
   preview.append(excerpt);
   if (/[a-z]{2,}/i.test(highlight.text) && !/\p{Script=Han}/u.test(highlight.text)) {
     const translation = element("p", "passage-translation");
@@ -167,10 +183,10 @@ function figureCard(figure, distance, highlight, source) {
   actions.append(externalLink(`跳到 PDF 第 ${figure.page} 页 ↗`, figure.pdf_url));
   const context = element("details", "figure-context");
   context.append(element("summary", "", `查看实验说明 · PDF 第 ${figure.context_page} 页`),
-    highlightText(element("p"), figure.context || "", highlight?.source === "context" ? highlight.text : null));
+    highlightText(element("p"), figure.context || "", highlight?.source === "context" ? highlight : null));
   if (highlight) article.append(highlightPreview(highlight));
   article.append(highlightText(element("p", "figure-caption"), figure.caption || "",
-    highlight?.source === "caption" ? highlight.text : null), actions, context);
+    highlight?.source === "caption" ? highlight : null), actions, context);
   return article;
 }
 
@@ -212,7 +228,7 @@ function showResult(result, sent) {
     const names = authors.slice(0, 6).join(" · ") + (authors.length > 6 ? " 等" : "");
     const abstract = document.createElement("details");
     abstract.append(element("summary", "", "查看摘要"), highlightText(element("p"),
-      paper.abstract || "暂无摘要", highlight?.source === "abstract" ? highlight.text : null));
+      paper.abstract || "暂无摘要", highlight?.source === "abstract" ? highlight : null));
     article.append(head, title, element("p", "authors", names));
     if (highlight) article.append(highlightPreview(highlight));
     article.append(abstract);
@@ -231,6 +247,8 @@ function showResult(result, sent) {
   const verify = result.verification;
   byId("recall").textContent = verify?.recall == null ? "" : `Recall@5 ${(100 * verify.recall).toFixed(0)}%`;
   byId("results").dataset.revision = result.revision;
+  latestRoute = { revision: result.revision, routes: result.routes };
+  showCluster();
   void loadTranslations(list);
 }
 
@@ -258,54 +276,102 @@ async function search(sent) {
   }
 }
 
+const copyLabels = {
+  ready: "就绪", standby: "待命", active: "本次读取", takeover: "接管读取", sync: "正在同步", offline: "不可用",
+};
+
+function showCluster() {
+  if (!clusterState) return;
+  const { port, revision, nodes } = clusterState;
+  // 只把成功查询实际返回的路由连到当前仍可读的分片副本。
+  const routes = latestRoute?.revision === revision
+    ? latestRoute.routes.filter((route) => nodes.some((node) => node.node === route.node && node.ready))
+    : [];
+  const pane = byId("node-list");
+  const signature = JSON.stringify([port, nodes, clusterBusy, collection, routes]);
+  if (pane.dataset.signature === signature) return;
+  pane.dataset.signature = signature;
+  pane.replaceChildren();
+  const coordinator = element("div", "node-line");
+  coordinator.append(element("strong", "", "协调节点"), element("span", "node-data", `:${port} · 在线`));
+  pane.append(coordinator);
+
+  const countPrefix = collection === "figure" ? "figure_" : "";
+  const topologyNodes = nodes.map((node) => {
+    const group = element("div", "node-group");
+    const row = element("div", "node-line");
+    const label = element("div", "node-info");
+    label.append(element("span", node.ready ? "dot online" : "dot"),
+      element("strong", "", `数据节点 ${node.node}`));
+    const info = node.ready ? `在线 · v${node.applied}` : node.online ? "正在同步" : "离线";
+    const action = node.online ? "stop" : "start";
+    const button = element("button", "node-button", action === "stop" ? "停止" : "恢复");
+    button.type = "button";
+    button.setAttribute("aria-label", `${button.textContent}数据节点 ${node.node}`);
+    button.disabled = clusterBusy;
+    button.onclick = () => controlNode(node.node, action);
+    row.append(label, element("span", "node-data", info), button);
+
+    const grid = element("div", "shard-copies");
+    const copies = [0, 1].map((shard) => {
+      const replica = shard !== node.shard;
+      const serves = routes.some((route) => route.node === node.node && route.shard === shard);
+      const state = !node.online ? "offline" : !node.ready ? "sync"
+        : serves ? (replica ? "takeover" : "active") : replica ? "standby" : "ready";
+      const copy = element("div", "shard-copy");
+      copy.dataset.state = state;
+      copy.dataset.shard = shard;
+      const count = node[countPrefix + (replica ? "replica" : "primary")];
+      const countLabel = Number.isInteger(count) && node.ready ? ` · ${count.toLocaleString("zh-CN")} 条` : "";
+      copy.append(element("strong", "", `分片 ${shard} · ${replica ? "副本" : "主分片"}`),
+        element("span", "", copyLabels[state] + countLabel));
+      grid.append(copy);
+      return { shard, state };
+    });
+    group.dataset.node = node.node;
+    group.append(row, grid);
+    pane.append(group);
+    return { id: node.node, health: node.ready ? "active" : node.online ? "sync" : "offline", copies };
+  });
+  topology?.update(topologyNodes, routes);
+}
+
 async function refreshCluster() {
+  const request = ++clusterRequest;
+  const badge = byId("header-status");
   try {
     const state = await api("/api/status");
+    if (request !== clusterRequest) return;
+    clusterState = state;
     const up = state.nodes.filter((node) => node.ready).length;
-    const badge = byId("header-status");
     badge.dataset.online = up === 2;
     badge.replaceChildren(document.createElement("i"), document.createTextNode(`${up}/2 数据节点可读`));
     byId("revision").textContent = `提交版本 ${state.revision}`;
-    const pane = byId("node-list");
-    const signature = JSON.stringify([state.port, state.nodes, clusterBusy, collection]);
-    if (pane.dataset.signature === signature) return;
-    pane.dataset.signature = signature;
-    pane.replaceChildren();
-    const coordinator = element("div", "node-line");
-    coordinator.append(element("strong", "", "协调节点"), element("span", "node-data", `:${state.port} · 在线`));
-    pane.append(coordinator);
-    for (const stateNode of state.nodes) {
-      const row = element("div", "node-line");
-      const label = element("div", "node-info");
-      label.append(element("span", stateNode.ready ? "dot online" : "dot"),
-        element("strong", "", `数据节点 ${stateNode.node}`));
-      const count = collection === "figure" ? stateNode.figure_primary : stateNode.primary;
-      const info = stateNode.ready ? `分片 ${stateNode.shard} · ${count ?? 0} 主记录` : (stateNode.online ? "正在同步" : "离线");
-      const action = stateNode.online ? "stop" : "start";
-      const button = element("button", "node-button", action === "stop" ? "停止" : "恢复");
-      button.type = "button";
-      button.setAttribute("aria-label", `${button.textContent}数据节点 ${stateNode.node}`);
-      button.disabled = clusterBusy;
-      button.onclick = () => controlNode(stateNode.node, action);
-      row.append(label, element("span", "node-data", info), button);
-      pane.append(row);
-    }
+    showCluster();
   } catch (error) {
-    byId("header-status").textContent = "协调节点未连接";
-    byId("header-status").dataset.online = "false";
+    if (request !== clusterRequest) return;
+    clusterState = null;
+    badge.textContent = "协调节点未连接";
+    badge.dataset.online = "false";
+    byId("revision").textContent = "状态未知";
+    const pane = byId("node-list");
+    delete pane.dataset.signature;
+    pane.replaceChildren(element("p", "route-note", "暂时无法读取集群状态。"));
+    topology?.update([], []);
   }
 }
 
 async function controlNode(number, action) {
   if (clusterBusy) return;
   clusterBusy = true;
-  document.querySelectorAll(".node-button").forEach((button) => { button.disabled = true; });
+  byId("node-list").querySelectorAll(".node-button").forEach((button) => { button.disabled = true; });
   const note = byId("node-message");
   note.textContent = action === "stop" ? "正在停止节点…" : "正在恢复节点…";
   try {
     await api(`/api/nodes/${number}/${action}`, {});
     await new Promise((resolve) => setTimeout(resolve, 320));
     note.textContent = `已提交${action === "stop" ? "停机" : "恢复"}操作。`;
+    await refreshCluster();
     // 保留原问题，重查一次才能在同一查询上看到新路由。
     if (lastSearch) await search(lastSearch);
   } catch (error) {
@@ -456,5 +522,12 @@ window.addEventListener("hashchange", () => {
   if (type !== collection) showCollection(type);
 });
 showCollection(location.hash === "#figures" ? "figure" : "paper");
+import("/topology.js").then(({ mountTopology }) => {
+  topology = mountTopology(byId("cluster-topology"));
+  delete byId("node-list").dataset.signature;
+  showCluster();
+}).catch(() => {
+  // 浏览器无法启用 WebGL 时，仍可用下面的分片状态和启停按钮。
+});
 loadBench();
 setInterval(() => { if (!clusterBusy) refreshCluster(); }, 2500);

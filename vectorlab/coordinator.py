@@ -17,7 +17,12 @@ from .news_vectors import NewsEncoder
 from .papers import ASSET_NAME, PaperSearch, collection_of, matches_filters, paper_filters, seed_figures, seed_papers
 from .ranking import top_k, top_k_matrix, unit_vector
 
-PAPER_FILES = {"/": "papers.html", "/papers.js": "papers.js", "/papers.css": "papers.css"}
+PAPER_FILES = {
+    "/": "papers.html", "/papers.js": "papers.js", "/papers.css": "papers.css",
+    "/topology.js": "topology.js",
+    "/vendor/three/three.module.min.js": "vendor/three/three.module.min.js",
+    "/vendor/three/three.core.min.js": "vendor/three/three.core.min.js",
+}
 NEWS_FILES = {
     "/": "news.html",
     "/news.js": "news.js",
@@ -290,6 +295,7 @@ class Coordinator:
                 isinstance(row["metadata"], dict) and len(encode(row["metadata"])) <= 16384,
                 "元数据须为不超过 16 KB 的 JSON 对象",
             )
+            check(not self.papers or collection_of(row) == "paper", "当前接口仅接受论文记录")
         canonical = json.dumps([method, row], sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         check(key is None or 1 <= len(key) <= 128, "请求标识长度须为 1–128")
@@ -318,7 +324,8 @@ class Coordinator:
             if method == "POST":
                 check(previous_row is None, "该 ID 已存在", 409)
             else:
-                check(previous_row is not None, "记录不存在", 404)
+                check(previous_row is not None and (not self.papers or collection_of(previous_row) == "paper"),
+                      "记录不存在", 404)
             row["id"] = ident
             if merge_metadata:
                 row["metadata"] = {**previous_row["metadata"], **row["metadata"]}
@@ -485,7 +492,8 @@ class Coordinator:
             ident = valid_id(int(match[1]))
             if method == "GET":
                 record = self.read_record(ident, self.head())
-                check(record is not None, "记录不存在", 404)
+                check(record is not None and (not self.papers or collection_of(record) == "paper"),
+                      "记录不存在", 404)
                 return record
             if method in ("PUT", "DELETE"):
                 return self.mutate(method, ident, body, headers.get("Idempotency-Key"))

@@ -4,6 +4,8 @@
 
 页面还提供 [实验图表检索](http://127.0.0.1:8310/#figures)。首批覆盖 7 篇公开论文的 34 张实验图和 20 张实验表。可按图表类型、年份与刊会筛选。在结果中点击预览可打开原图，另有论文 PDF 的定位链接。
 
+「系统验证」里的「节点与分片」显示每个节点的主分片、副本、提交版本和记录数。可拖动三维拓扑，查询后连线指向实际服务的分片副本，结果卡片也标注实际节点和分片。停止或恢复节点后，页面会自动重查上一次查询。Three.js 随项目提供。
+
 ## 启动
 
 在本机可以双击 `start.command`，也可以从项目目录运行以下命令。
@@ -113,7 +115,7 @@ flowchart LR
 | API | 作用 |
 |---|---|
 | `GET /api/papers/catalog` | 查询论文数量与筛选项 |
-| `POST /api/papers/search` | 接收自然语言、筛选及模式，返回论文和分片路由 |
+| `POST /api/papers/search` | 接收自然语言、筛选及模式，返回论文和分片路由。`include_excerpts: true` 返回摘要摘录、句序号和字符位置 |
 | `GET /api/figures/catalog`、`POST /api/figures/search` | 读取图表库及筛选项，检索图表，支持 `filters.figure_type` |
 | `GET /figures/{name}.png` | 打开或查看原始图表裁图 |
 | `POST /api/search` | 接收预编码向量，供程序检索和跑基准 |
@@ -127,6 +129,8 @@ curl --noproxy '*' http://127.0.0.1:8310/api/papers/search \
 ```
 
 ## 答辩验证
+
+答辩材料见[项目答辩说明](<docs/defense/Vector Atlas 课程大作业答辩说明.docx>)和[论文检索版 PPT](<docs/defense/Vector Atlas 课程答辩 论文检索版.pptx>)。
 
 结果见 [实验记录](results/README.md)、[原始 JSON](results/verification.json) 和 [性能曲线](results/performance.png)。
 

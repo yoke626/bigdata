@@ -1,4 +1,5 @@
 """导入论文和图表。把网页上的文字问题交给向量检索。"""
+from collections import OrderedDict
 import hashlib
 import json
 import re
@@ -12,7 +13,6 @@ from .translation import PassageTranslation
 
 
 ASSET_NAME = re.compile(r"[a-z0-9-]+\.png")
-SENTENCE_BREAK = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+|\n+")
 SHORT_TOPICS = {
     "微调": "Model fine-tuning: adapting pretrained models to downstream tasks with full or parameter-efficient fine-tuning",
     "大模型微调": "Fine-tuning large language models with supervised or parameter-efficient methods",
@@ -23,6 +23,55 @@ TOPIC_ALIASES = {
     "大语言模型微调": "大模型微调", "llm 微调": "大模型微调", "微调大模型": "大模型微调",
     "peft": "参数高效微调",
 }
+
+
+SENTENCE_END = re.compile(r"""[。！？]+[”’」』】）]*|[.!?]+["”’')\]]*(?=\s|$)|\r?\n[ \t]*\r?\n""")
+ABBREVIATION = re.compile(r"\b(?:(?i:e\.g|i\.e|et al|fig|eq|ref|dr|prof|vs)\.|(?:[A-Z]\.){2,})$")
+MAX_EXCERPT_CHARS = 420
+EXCERPT_CACHE_LIMIT = 4096
+
+
+def abstract_sentences(text):
+    """返回原文中每句的起止位置，保留小数、常见缩写和原始标点。"""
+    spans = []
+    start = 0
+    for end_mark in SENTENCE_END.finditer(text):
+        end = end_mark.end()
+        if end_mark[0].startswith(".") and ABBREVIATION.search(text[max(start, end - 16):end]):
+            continue
+        sentence = text[start:end]
+        if sentence.strip():
+            spans.append((end - len(sentence.lstrip()), start + len(sentence.rstrip())))
+        start = end
+    tail = text[start:]
+    if tail.strip():
+        spans.append((len(text) - len(tail.lstrip()), start + len(tail.rstrip())))
+    return spans
+
+
+def best_excerpt(text, spans, scores):
+    """优先选最匹配的一句。相邻句也相关且够短时，一起显示。"""
+    first = last = best = int(np.argmax(scores))
+    start, end = spans[best]
+    if end - start <= 190:
+        neighbors = [
+            i for i in (best - 1, best + 1)
+            if 0 <= i < len(spans) and scores[i] >= scores[best] - 0.035
+            and spans[max(i, best)][1] - spans[min(i, best)][0] <= MAX_EXCERPT_CHARS
+        ]
+        if neighbors:
+            first, last = sorted((best, max(neighbors, key=lambda i: scores[i])))
+            start, end = spans[first][0], spans[last][1]
+    truncated = end - start > MAX_EXCERPT_CHARS
+    if truncated:
+        cap = start + MAX_EXCERPT_CHARS
+        space = text.rfind(" ", cap - 40, cap + 1)
+        end = space if space >= 0 else cap
+    return {
+        "text": text[start:end], "start": start, "end": end,
+        "first_sentence": first + 1, "last_sentence": last + 1, "truncated": truncated,
+        "similarity": float(np.clip(scores[best], -1.0, 1.0)),
+    }
 
 
 def corpus_data(text_path, vector_path, manifest, text_hash_key, dimension):
@@ -114,6 +163,7 @@ class PaperSearch:
         self.coordinator = coordinator
         self.model = None
         self.catalog_cache = {}
+        self.excerpt_cache = OrderedDict()
         self.translation = PassageTranslation()
 
     def encode(self, query):
@@ -126,30 +176,47 @@ class PaperSearch:
                     raise Problem(503, "文本模型不可用，请按 README 安装依赖与模型") from exc
             return self.model.encode([query], query=True)[0].tolist()
 
-    def highlight_passages(self, rows, vector, collection):
-        """对已经返回的结果逐段比较，挑出与问题余弦相似度最高的原文。"""
-        fields = ("caption", "context", "title") if collection == "figure" else ("title", "abstract")
-        passages = []
-        for row_index, row in enumerate(rows):
+    def add_excerpts(self, rows, vector, collection, highlight, include_excerpts):
+        """在排名完成后选取原文片段，重复查询时复用句子向量。"""
+        fields = ("caption", "context", "title") if collection == "figure" else ("abstract", "title")
+        entries = []
+        for row in rows:
             for source in fields:
-                original = row["metadata"].get(source)
-                if not isinstance(original, str):
+                if source != "abstract" and not highlight:
                     continue
-                parts = [original] if source == "title" else SENTENCE_BREAK.split(original)
-                passages.extend((row_index, source, part.strip()) for part in parts if part.strip())
+                text = row["metadata"].get(source)
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                spans = [(0, len(text))] if source == "title" else abstract_sentences(text)
+                entries.append((row, source, text, spans, [text[start:end] for start, end in spans]))
+                if collection == "paper":
+                    break
+        if not entries:
+            return
+
+        passages = list(dict.fromkeys(sentence for *_, sentences in entries for sentence in sentences))
+        with self.coordinator.encoder_lock:
+            missing = [text for text in passages if text not in self.excerpt_cache]
+            for offset in range(0, len(missing), 16):
+                batch = missing[offset:offset + 16]
+                vectors = self.model.encode(batch, query=False)
+                self.excerpt_cache.update((text, encoded.copy()) for text, encoded in zip(batch, vectors))
+            embeddings = {}
+            for text in passages:
+                embeddings[text] = self.excerpt_cache[text]
+                self.excerpt_cache.move_to_end(text)
+            while len(self.excerpt_cache) > EXCERPT_CACHE_LIMIT:
+                self.excerpt_cache.popitem(last=False)
 
         query = np.asarray(vector, dtype=np.float32)
-        # 分批处理句子，限制批次填充和模型推理所需的内存。
-        best_scores = [-float("inf")] * len(rows)
-        for offset in range(0, len(passages), 16):
-            batch = passages[offset:offset + 16]
-            with self.coordinator.encoder_lock:
-                embeddings = self.model.encode([text for _, _, text in batch], query=False)
-            similarities = np.clip(embeddings @ query, -1.0, 1.0)
-            for (index, source, text), score in zip(batch, similarities):
-                if score > best_scores[index]:
-                    best_scores[index] = float(score)
-                    rows[index]["highlight"] = {"source": source, "text": text, "similarity": round(float(score), 3)}
+        for row, source, text, spans, sentences in entries:
+            scores = np.asarray([embeddings[sentence] for sentence in sentences]) @ query
+            excerpt = best_excerpt(text, spans, scores)
+            if include_excerpts and source == "abstract":
+                row["excerpt"] = excerpt
+            previous = row.get("highlight")
+            if highlight and (previous is None or excerpt["similarity"] > previous["similarity"]):
+                row["highlight"] = {**excerpt, "source": source}
 
     def catalog(self, collection="paper"):
         """统计当前版本的记录数，并返回可供网页选择的筛选项。"""
@@ -182,6 +249,8 @@ class PaperSearch:
         check(type(verify) is bool, "verify 须为布尔值")
         highlight = body.get("highlight", False)
         check(type(highlight) is bool, "highlight 须为布尔值")
+        include_excerpts = body.get("include_excerpts", False)
+        check(type(include_excerpts) is bool, "include_excerpts 须为布尔值")
         query = body.get("query")
         check(isinstance(query, str) and 2 <= len(query.strip()) <= 300, "请输入 2–300 个字符的查询")
         query = query.strip()
@@ -214,8 +283,12 @@ class PaperSearch:
                 "oracle_ids": oracle, "actual_ids": actual, "ordered_match": actual == oracle,
                 "recall": len(set(oracle) & set(actual)) / len(oracle) if oracle else None,
             }
-        if highlight:
+        if highlight or include_excerpts:
             explaining = time.perf_counter()
-            self.highlight_passages(displayed, vector, collection)
-            result["highlight_ms"] = round((time.perf_counter() - explaining) * 1000, 3)
+            self.add_excerpts(displayed, vector, collection, highlight, include_excerpts)
+            elapsed_ms = round((time.perf_counter() - explaining) * 1000, 3)
+            if highlight:
+                result["highlight_ms"] = elapsed_ms
+            if include_excerpts:
+                result["excerpt_ms"] = elapsed_ms
         return result
