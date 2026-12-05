@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
-from vectorlab.common import Config, ROOT, rpc
+from vectorlab.common import Config, ROOT, rpc, shard_for
 from verify_papers import wait_for
 
 
@@ -33,6 +33,13 @@ def original_crop(port, folder, record, opener):
         payload = response.read()
         assert response.headers.get_content_type() == "image/png"
     assert payload.startswith(b"\x89PNG\r\n\x1a\n") and payload == (folder / name).read_bytes()
+
+
+def verify_sources(search, strategy):
+    routes = {route["shard"]: route for route in search["routes"]}
+    for row in search["rows"]:
+        route = routes[shard_for(row["id"], strategy)]
+        assert row["source"] == {key: route[key] for key in ("shard", "node", "replica")}
 
 
 def main():
@@ -84,16 +91,21 @@ def main():
 
     body = {"query": CASES[0][0], "verify": True}
     before = request("/api/figures/search", body)
+    verify_sources(before, cfg.shard_strategy)
     try:
         request("/api/nodes/1/stop", {})
         wait_for(request, lambda status: not status["nodes"][0]["online"])
         failover = request("/api/figures/search", body)
         assert any(route["replica"] for route in failover["routes"])
-        assert failover["rows"] == before["rows"]
+        verify_sources(failover, cfg.shard_strategy)
+        assert [{key: value for key, value in row.items() if key != "source"} for row in failover["rows"]] == [
+            {key: value for key, value in row.items() if key != "source"} for row in before["rows"]
+        ]
     finally:
         request("/api/nodes/1/start", {})
     wait_for(request, lambda state: all(node["ready"] for node in state["nodes"]))
     recovered = request("/api/figures/search", body)
+    verify_sources(recovered, cfg.shard_strategy)
     assert recovered["rows"] == before["rows"] and not any(route["replica"] for route in recovered["routes"])
 
     report = {"recorded_at": datetime.now(timezone.utc).isoformat(),

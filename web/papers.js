@@ -40,12 +40,12 @@ function element(tag, className, value) {
   return node;
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
   // 带参数的操作使用 POST，读取状态和筛选目录使用 GET。
   const opts = body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   };
-  const response = await fetch(path, opts);
+  const response = await fetch(path, { ...opts, signal });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || `请求失败（${response.status}）`);
   return result;
@@ -59,6 +59,8 @@ function message(note, error = false) {
 
 function clearResults() {
   byId("timing").textContent = "";
+  byId("query-expansion").hidden = true;
+  byId("ranking-note").hidden = true;
   byId("results").replaceChildren();
   byId("routes").replaceChildren();
   byId("route-empty").hidden = false;
@@ -75,13 +77,70 @@ function externalLink(label, url) {
   return link;
 }
 
-function figureCard(figure, distance) {
+function highlightText(node, text, excerpt) {
+  const start = excerpt ? text.indexOf(excerpt) : -1;
+  if (start < 0) {
+    node.textContent = text;
+  } else {
+    node.replaceChildren(text.slice(0, start), element("mark", "passage-mark", excerpt),
+      text.slice(start + excerpt.length));
+  }
+  return node;
+}
+
+function highlightPreview(highlight) {
+  const sources = { title: "标题", abstract: "摘要", caption: "图表说明", context: "实验说明" };
+  const preview = element("div", "passage-preview");
+  preview.append(element("span", "passage-label", `相关原文 · ${sources[highlight.source]}`),
+    element("span", "passage-score", `片段相似度 ${highlight.similarity.toFixed(3)}`));
+  const excerpt = element("p", "passage-excerpt");
+  excerpt.append(element("mark", "passage-mark", highlight.text));
+  preview.append(excerpt);
+  if (/[a-z]{2,}/i.test(highlight.text) && !/\p{Script=Han}/u.test(highlight.text)) {
+    const translation = element("p", "passage-translation");
+    translation.lang = "zh-CN";
+    const text = element("span", "passage-translation-text", "正在翻译…");
+    text.dataset.source = highlight.text;
+    const label = element("span", "passage-translation-label", "中文译文");
+    label.title = "机器翻译";
+    translation.append(label, text);
+    preview.append(translation);
+  }
+  return preview;
+}
+
+async function loadTranslations(list) {
+  const lines = Array.from(list.querySelectorAll(".passage-translation-text"));
+  if (!lines.length) return;
+  try {
+    const { translations } = await api("/api/papers/translate",
+      { texts: lines.map((line) => line.dataset.source) }, AbortSignal.timeout(20000));
+    for (const [index, line] of lines.entries()) {
+      line.textContent = translations[index] || "译文暂不可用";
+    }
+  } catch (error) {
+    for (const line of lines) {
+      line.textContent = "译文暂不可用";
+      line.title = error.message;
+    }
+  }
+}
+
+function resultSource(source) {
+  const role = source.replica ? "副本接管" : "主副本";
+  const label = element("span", "result-source", `数据节点 ${source.node} · 分片 ${source.shard} · ${role}`);
+  label.dataset.replica = String(source.replica);
+  return label;
+}
+
+function figureCard(figure, distance, highlight, source) {
   const article = element("article", "paper figure-card");
   const label = `${figure.figure_type === "table" ? "表" : "图"} ${figure.number}`;
   const head = element("div", "paper-head");
   head.append(element("span", "venue", label), element("span", "", `PDF 第 ${figure.page} 页`),
     element("span", "", `${figure.venue} · ${figure.year}`),
-    element("span", "", `相似度 ${(1 - distance).toFixed(3)}`));
+    element("span", "", `整体相似度 ${(1 - distance).toFixed(3)}`));
+  if (source) head.append(resultSource(source));
   const title = element("h3", "paper-title");
   title.append(externalLink(figure.title, figure.url));
   article.append(head, title);
@@ -108,19 +167,34 @@ function figureCard(figure, distance) {
   actions.append(externalLink(`跳到 PDF 第 ${figure.page} 页 ↗`, figure.pdf_url));
   const context = element("details", "figure-context");
   context.append(element("summary", "", `查看实验说明 · PDF 第 ${figure.context_page} 页`),
-    element("p", "", figure.context));
-  article.append(element("p", "figure-caption", figure.caption), actions, context);
+    highlightText(element("p"), figure.context || "", highlight?.source === "context" ? highlight.text : null));
+  if (highlight) article.append(highlightPreview(highlight));
+  article.append(highlightText(element("p", "figure-caption"), figure.caption || "",
+    highlight?.source === "caption" ? highlight.text : null), actions, context);
   return article;
 }
 
 function showResult(result, sent) {
   const list = byId("results");
   list.replaceChildren();
-  byId("timing").textContent = `${result.rows.length} 条 · 检索 ${result.search_ms} ms · 编码 ${result.encoding_ms} ms`;
+  const highlightTime = result.highlight_ms == null ? "" : ` · 高亮 ${result.highlight_ms} ms`;
+  byId("timing").textContent = `${result.rows.length} 条 · 检索 ${result.search_ms} ms · 编码 ${result.encoding_ms} ms${highlightTime}`;
+  const expansion = byId("query-expansion");
+  expansion.hidden = !result.query_expansion;
+  if (result.query_expansion) {
+    const { input, encoded } = result.query_expansion;
+    const english = element("span", "", encoded);
+    english.lang = "en";
+    expansion.replaceChildren(element("strong", "", `查询扩展 · ${input}`), " → ", english);
+  }
+  const note = byId("ranking-note");
+  const indexedText = sent.collection === "figure" ? "图表说明、实验说明与论文标题" : "论文标题与摘要";
+  note.textContent = `排序使用${indexedText}的整体向量。高亮片段在检索后单独评分，供你核对原文。`;
+  note.hidden = !result.rows.some((row) => row.highlight);
   if (!result.rows.length) message(`没有符合条件的${views[sent.collection].noun}。可以放宽筛选条件。`);
-  for (const { metadata: paper, distance } of result.rows) {
+  for (const { metadata: paper, distance, highlight, source } of result.rows) {
     if (sent.collection === "figure") {
-      list.append(figureCard(paper, distance));
+      list.append(figureCard(paper, distance, highlight, source));
       continue;
     }
     const article = element("article", "paper");
@@ -129,15 +203,19 @@ function showResult(result, sent) {
       element("span", "", paper.year),
       element("span", "", paper.field),
       element("span", "", `OpenAlex 被引 ${paper.cited_by ?? "—"}`),
-      element("span", "", `相似度 ${(1 - distance).toFixed(3)}`));
+      element("span", "", `整体相似度 ${(1 - distance).toFixed(3)}`));
+    if (source) head.append(resultSource(source));
     if (paper.citations_as_of) head.title = `引文统计日期 ${paper.citations_as_of}`;
     const title = element("h3", "paper-title");
     title.append(externalLink(paper.title || "未命名论文", paper.url));
     const authors = Array.isArray(paper.authors) ? paper.authors : [];
     const names = authors.slice(0, 6).join(" · ") + (authors.length > 6 ? " 等" : "");
     const abstract = document.createElement("details");
-    abstract.append(element("summary", "", "查看摘要"), element("p", "", paper.abstract || "暂无摘要"));
-    article.append(head, title, element("p", "authors", names), abstract);
+    abstract.append(element("summary", "", "查看摘要"), highlightText(element("p"),
+      paper.abstract || "暂无摘要", highlight?.source === "abstract" ? highlight.text : null));
+    article.append(head, title, element("p", "authors", names));
+    if (highlight) article.append(highlightPreview(highlight));
+    article.append(abstract);
     list.append(article);
   }
   const routes = byId("routes");
@@ -153,6 +231,7 @@ function showResult(result, sent) {
   const verify = result.verification;
   byId("recall").textContent = verify?.recall == null ? "" : `Recall@5 ${(100 * verify.recall).toFixed(0)}%`;
   byId("results").dataset.revision = result.revision;
+  void loadTranslations(list);
 }
 
 async function search(sent) {
@@ -160,7 +239,7 @@ async function search(sent) {
   searchBusy = true;
   byId("submit").disabled = true;
   byId("submit").textContent = "检索中…";
-  message("正在编码查询并检索两个分片…");
+  message("正在检索两个分片并定位相关原文…");
   clearResults();
   try {
     const { collection: type, ...body } = sent;
@@ -349,7 +428,7 @@ byId("search-form").addEventListener("submit", (event) => {
     if (value) filters[key] = key === "year" ? Number(value) : value;
   }
   const mode = byId("mode").value;
-  search({ collection, query, filters, mode, nprobe: Number(byId("nprobe").value), verify: true });
+  search({ collection, query, filters, mode, nprobe: Number(byId("nprobe").value), verify: true, highlight: true });
 });
 
 document.querySelectorAll("[data-query]").forEach((button) => {

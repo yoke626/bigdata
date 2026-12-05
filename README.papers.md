@@ -31,6 +31,10 @@ curl --fail --location --output models/e5-small/tokenizer.json https://huggingfa
 .venv/bin/python manage.py --config paper-cluster.json start
 ```
 
+## 中文译文
+
+论文和图表卡片会在高亮英文原文下显示中文译文。首次使用请运行 `python prepare_translation.py` 下载约 120 MB 的模型文件。下载完成后，本机协调节点使用 [OPUS-MT 英中模型](https://huggingface.co/Helsinki-NLP/opus-mt-en-zh) 的量化 ONNX 版本生成译文。译文在检索结果显示后单独加载。技术细节以英文原文为准。
+
 ## 实验图表
 
 - 图表每项独立编码。检索文本包括原始图注或表注、相关实验正文和论文标题。保留图表号、PDF 文件页码、实验说明所在页，以及原始 PDF 链接。
@@ -66,6 +70,8 @@ curl --fail --location --output models/e5-small/tokenizer.json https://huggingfa
 采集于 2026-12-02。覆盖 12 个来源，其中会议论文 663 篇、期刊文章 337 篇。2026 年 300 篇、2025 年 260 篇、2024 年 240 篇、2023 年 96 篇、2022 年 104 篇。四个方向各 250 篇，方向字段按刊会分组。同一来源、年份内优先取高被引记录，多个来源轮流取样。ACL 优先正式长文卷，ICML 只接纳对应届次的正式论文集。PVLDB 条目依据来源和篇幅筛选，投稿轨道未经逐篇核验。OpenAlex 是摘要和引用计数的来源，超链接指向原始出版页或 DOI。[CCF 第七版目录](https://www.ccf.org.cn/Academic_Evaluation/By_category/2026-03-31/870181.shtml) · [OpenAlex works 数据字段](https://help.openalex.org/data/works/attributes/)
 
 编码采用 Multilingual E5 Small 的 INT8 ONNX 版本。论文输入为 `passage: 标题 + 摘要`，查询输入为 `query: 问题`。对有效 token 平均池化后做 L2 归一化，两端使用同一编码器。模型参数中输入上限是 512 token。模型文件 SHA-256 对照了 ONNX 仓库固定版本的 LFS 记录。[上游模型说明](https://huggingface.co/intfloat/multilingual-e5-small) · [ONNX 版本](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
+
+「微调」「大模型微调」「PEFT」等短术语会展开为对应的英文研究主题再编码。结果上方显示实际用于编码的文本。分布式检索、单机对照和片段高亮共用同一个查询向量。
 
 重建语料的步骤如下。OpenAlex 的被引量会随时间更新，复现本次验收请使用已归档的语料快照。使用另一批数据时，为它配置新的 `data_directory`。
 

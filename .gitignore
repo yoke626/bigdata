@@ -11,4 +11,5 @@ experiment-results/
 /.qa-browsers/
 /runtime-papers/
 /models/e5-small/
+/models/opus-mt-en-zh/
 *.part

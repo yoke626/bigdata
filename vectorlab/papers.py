@@ -8,9 +8,21 @@ import numpy as np
 
 from .common import Problem, check, encode, valid_id
 from .paper_vectors import PaperEncoder
+from .translation import PassageTranslation
 
 
 ASSET_NAME = re.compile(r"[a-z0-9-]+\.png")
+SENTENCE_BREAK = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+|\n+")
+SHORT_TOPICS = {
+    "微调": "Model fine-tuning: adapting pretrained models to downstream tasks with full or parameter-efficient fine-tuning",
+    "大模型微调": "Fine-tuning large language models with supervised or parameter-efficient methods",
+    "参数高效微调": "Parameter-efficient fine-tuning (PEFT) of pretrained models",
+}
+TOPIC_ALIASES = {
+    "模型微调": "微调", "微调论文": "微调", "微调方法": "微调",
+    "大语言模型微调": "大模型微调", "llm 微调": "大模型微调", "微调大模型": "大模型微调",
+    "peft": "参数高效微调",
+}
 
 
 def corpus_data(text_path, vector_path, manifest, text_hash_key, dimension):
@@ -102,9 +114,9 @@ class PaperSearch:
         self.coordinator = coordinator
         self.model = None
         self.catalog_cache = {}
+        self.translation = PassageTranslation()
 
     def encode(self, query):
-        check(isinstance(query, str) and 2 <= len(query.strip()) <= 300, "请输入 2–300 个字符的查询")
         # 首次查询才加载模型。同一时间只允许一个请求使用编码器。
         with self.coordinator.encoder_lock:
             if self.model is None:
@@ -112,7 +124,32 @@ class PaperSearch:
                     self.model = PaperEncoder(self.coordinator.cfg.paper_model)
                 except (OSError, ImportError, ValueError, RuntimeError) as exc:
                     raise Problem(503, "文本模型不可用，请按 README 安装依赖与模型") from exc
-            return self.model.encode([query.strip()], query=True)[0].tolist()
+            return self.model.encode([query], query=True)[0].tolist()
+
+    def highlight_passages(self, rows, vector, collection):
+        """对已经返回的结果逐段比较，挑出与问题余弦相似度最高的原文。"""
+        fields = ("caption", "context", "title") if collection == "figure" else ("title", "abstract")
+        passages = []
+        for row_index, row in enumerate(rows):
+            for source in fields:
+                original = row["metadata"].get(source)
+                if not isinstance(original, str):
+                    continue
+                parts = [original] if source == "title" else SENTENCE_BREAK.split(original)
+                passages.extend((row_index, source, part.strip()) for part in parts if part.strip())
+
+        query = np.asarray(vector, dtype=np.float32)
+        # 分批处理句子，限制批次填充和模型推理所需的内存。
+        best_scores = [-float("inf")] * len(rows)
+        for offset in range(0, len(passages), 16):
+            batch = passages[offset:offset + 16]
+            with self.coordinator.encoder_lock:
+                embeddings = self.model.encode([text for _, _, text in batch], query=False)
+            similarities = np.clip(embeddings @ query, -1.0, 1.0)
+            for (index, source, text), score in zip(batch, similarities):
+                if score > best_scores[index]:
+                    best_scores[index] = float(score)
+                    rows[index]["highlight"] = {"source": source, "text": text, "similarity": round(float(score), 3)}
 
     def catalog(self, collection="paper"):
         """统计当前版本的记录数，并返回可供网页选择的筛选项。"""
@@ -143,8 +180,16 @@ class PaperSearch:
         filters = paper_filters(body, collection)
         verify = body.get("verify", False)
         check(type(verify) is bool, "verify 须为布尔值")
+        highlight = body.get("highlight", False)
+        check(type(highlight) is bool, "highlight 须为布尔值")
+        query = body.get("query")
+        check(isinstance(query, str) and 2 <= len(query.strip()) <= 300, "请输入 2–300 个字符的查询")
+        query = query.strip()
+        # 只展开完整匹配的短术语，保留较长问题中用户提供的上下文。
+        topic = " ".join(query.rstrip("。？！?!").split()).casefold()
+        expanded_query = SHORT_TOPICS.get(TOPIC_ALIASES.get(topic, topic))
         started = time.perf_counter()
-        vector = self.encode(body.get("query"))
+        vector = self.encode(expanded_query or query)
         encoded = time.perf_counter()
         rev = coordinator.head()
         rows, routes = coordinator.search(vector, k, rev, options, filters, collection=collection)
@@ -158,6 +203,8 @@ class PaperSearch:
             "filters": filters, "encoding_ms": round((encoded - started) * 1000, 3),
             "search_ms": round((elapsed - encoded) * 1000, 3),
         }
+        if expanded_query:
+            result["query_expansion"] = {"input": query, "encoded": expanded_query}
         if verify:
             expected, _ = coordinator.search(vector, k, rev, {"mode": "single", "metric": options["metric"]},
                                              filters, collection=collection)
@@ -167,4 +214,8 @@ class PaperSearch:
                 "oracle_ids": oracle, "actual_ids": actual, "ordered_match": actual == oracle,
                 "recall": len(set(oracle) & set(actual)) / len(oracle) if oracle else None,
             }
+        if highlight:
+            explaining = time.perf_counter()
+            self.highlight_passages(displayed, vector, collection)
+            result["highlight_ms"] = round((time.perf_counter() - explaining) * 1000, 3)
         return result

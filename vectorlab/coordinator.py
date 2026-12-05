@@ -128,9 +128,14 @@ class Coordinator:
         rows, routes = [], []
         for future in futures:
             result, route = future.result()
-            rows.extend(result["rows"])
+            shard_rows = result["rows"]
             if path == "/search":
-                route.update(result["search"], candidates=len(result["rows"]))
+                # 将实际读取来源附在局部候选上，供全局合并后的每条结果展示。
+                source = route.copy()
+                rows.extend({**row, "source": source} for row in shard_rows)
+                route.update(result["search"], candidates=len(shard_rows))
+            else:
+                rows.extend(shard_rows)
             routes.append(route)
         return rows, routes
 
@@ -402,6 +407,8 @@ class Coordinator:
         """根据请求的方法和路径选择要执行的操作。"""
         assets = PAPER_FILES if self.papers else NEWS_FILES
         if self.papers:
+            if (method, path) == ("POST", "/api/papers/translate"):
+                return self.papers.translation.handle(body)
             # 论文和图表使用同一套查询代码，集合参数决定在哪个索引里搜。
             for resource, collection in (("papers", "paper"), ("figures", "figure")):
                 if (method, path) == ("GET", f"/api/{resource}/catalog"):
