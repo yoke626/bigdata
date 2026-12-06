@@ -51,10 +51,19 @@ class Config:
         self.nodes = data["nodes"]
         self.dim = data["dimension"]
         self.timeout = data["timeout_seconds"]
+        self.search_timeout = data.get("search_timeout_seconds", self.timeout)
         self.news = data.get("news", False)
         self.papers = data.get("papers", False)
         self.paper_data = self.path.parent / data.get("paper_data", "data")
+        supplements = data.get("paper_supplements", [])
+        if not isinstance(supplements, list) or any(not isinstance(path, str) or not path for path in supplements):
+            raise ValueError("paper_supplements 须为数据目录列表")
+        self.paper_supplements = tuple(self.path.parent / path for path in supplements)
         self.paper_model = self.path.parent / data.get("paper_model", "models/e5-small")
+        self.cpu_cores = data.get("cpu_cores", 0)
+        self.compute_threads = data.get("compute_threads", 0)
+        if any(type(limit) is not int or not 0 <= limit <= 64 for limit in (self.cpu_cores, self.compute_threads)):
+            raise ValueError("CPU 核数和计算线程数须为 0–64 的整数")
         self.shard_strategy = data.get("shard_strategy", "parity")
         if self.shard_strategy not in ("parity", "hash"):
             raise ValueError("shard_strategy 必须是 parity 或 hash")
@@ -62,6 +71,9 @@ class Config:
             raise ValueError("配置须提供两个数据节点，三个服务端口须互不相同")
         if not (1 <= self.dim <= 1024 and self.timeout > 0):
             raise ValueError("向量维度须在 1–1024 之间，等待时间须大于 0")
+        if (type(self.search_timeout) not in (float, int) or not math.isfinite(self.search_timeout)
+                or self.search_timeout <= 0):
+            raise ValueError("搜索超时时间须为正数")
         if self.papers and self.news:
             raise ValueError("一个集群配置只能启用一种文本语料")
         self.folder = self.path.parent / data["data_directory"]
@@ -100,6 +112,37 @@ class Config:
             )
 
 
+def constrain_process(cfg):
+    """在加载数值库前，为当前服务进程设置线程上限和 CPU 亲和性。"""
+    if cfg.compute_threads:
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                     "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS"):
+            os.environ[name] = str(cfg.compute_threads)
+
+    affinity = None
+    if cfg.cpu_cores and hasattr(os, "sched_getaffinity"):
+        affinity = sorted(os.sched_getaffinity(0))[:cfg.cpu_cores]
+        os.sched_setaffinity(0, affinity)
+    elif cfg.cpu_cores and os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                                 ctypes.POINTER(ctypes.c_size_t)]
+        kernel.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+        process = kernel.GetCurrentProcess()
+        allowed, system = ctypes.c_size_t(), ctypes.c_size_t()
+        if not kernel.GetProcessAffinityMask(process, ctypes.byref(allowed), ctypes.byref(system)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        affinity = [cpu for cpu in range(allowed.value.bit_length()) if allowed.value & (1 << cpu)][:cfg.cpu_cores]
+        if not kernel.SetProcessAffinityMask(process, sum(1 << cpu for cpu in affinity)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    return {"cpu_affinity": affinity, "compute_threads": cfg.compute_threads or None}
+
+
 @contextlib.contextmanager
 def database(path):
     """执行成功时提交，发生异常时回滚，退出时关闭连接。"""
@@ -129,8 +172,10 @@ def rpc(port, path, body=None, *, method=None, token=None, timeout=2):
         if response.status >= 400:
             raise Problem(response.status, result.get("error", "节点请求失败"))
         return result
+    except TimeoutError as exc:
+        raise Problem(503, f"端口 {port} 的服务在 {timeout:g} 秒内未响应") from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        raise Problem(503, f"端口 {port} 的服务不可达或响应超时") from exc
+        raise Problem(503, f"无法读取端口 {port} 的服务响应") from exc
     finally:
         conn.close()
 

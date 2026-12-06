@@ -1,6 +1,6 @@
 # Vector Atlas · 论文检索
 
-在本机运行的三进程分布式向量数据库。输入中英文问题，检索 1,000 篇计算机领域论文的标题和摘要，可按年份、来源和方向筛选。结果展示出处、OpenAlex 被引量、相似度和原文链接。页面右侧显示分片路由、探测簇数以及副本接管。
+在本机运行的三进程分布式向量数据库。输入中英文问题，检索 13,000 篇计算机领域论文的标题和摘要，可按年份、来源和方向筛选。论文库保留原有 1,000 篇 OpenAlex 刊会论文，另收录 12,000 篇 arXiv 预印本。预印本卡片标明来源，摘要旁提供原文链接。页面右侧显示分片路由、探测簇数以及副本接管。
 
 页面还提供 [实验图表检索](http://127.0.0.1:8310/#figures)。首批覆盖 7 篇公开论文的 34 张实验图和 20 张实验表。可按图表类型、年份与刊会筛选。在结果中点击预览可打开原图，另有论文 PDF 的定位链接。
 
@@ -8,14 +8,14 @@
 
 ## 启动
 
-在本机可以双击 `start.command`，也可以从项目目录运行以下命令。
+Windows 可以双击 `start-paper.cmd` 和 `stop-paper.cmd`。macOS 可以双击 `start.command` 和 `stop.command`。也可以从项目目录运行以下命令。
 
 ```bash
 .venv/bin/python manage.py --config paper-cluster.json start
 .venv/bin/python manage.py --config paper-cluster.json status
 ```
 
-打开 [论文检索页](http://127.0.0.1:8310/)。初次初始化会将论文导入两个节点，等页面显示「2/2 数据节点可读」与 1,000 篇即可。下面是几条可以直接搜索的问题。
+打开 [论文检索页](http://127.0.0.1:8310/)。首次导入扩充语料时，等页面显示「2/2 数据节点可读」和 13,000 篇再测量。已有的论文与图表数据会保留，扩充批次同步到两台数据节点后才对查询可见。下面是几条可以直接搜索的问题。
 
 - 参数高效微调 PEFT、LoRA 和 adapters 怎样降低大语言模型的训练开销？
 - How can a model learn from its own generated answers via self-distillation?（可选 ICML）
@@ -32,6 +32,10 @@ curl --fail --location --output models/e5-small/model.onnx https://huggingface.c
 curl --fail --location --output models/e5-small/tokenizer.json https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/tokenizer.json
 .venv/bin/python manage.py --config paper-cluster.json start
 ```
+
+### 本机资源限制
+
+默认配置将项目的协调节点和两个数据节点限制在同一个可用逻辑 CPU 上，每个进程的 ONNX 和数值计算使用一个线程。Windows 和 Linux 使用进程 CPU 亲和性，其他平台应用计算线程上限。页面的节点栏显示生效的限制。需要恢复默认资源时，把 `paper-cluster.json` 中的 `cpu_cores` 与 `compute_threads` 都设为 `0`，然后重启整个集群。
 
 ## 中文译文
 
@@ -68,8 +72,18 @@ curl --fail --location --output models/e5-small/tokenizer.json https://huggingfa
 | `data/manifest.json` | 来源清单、采集查询、年份与刊会分布、语料 SHA-256 |
 | `data/encoding.json` | 数据、向量、编码模型和分词器校验值 |
 | `data/queries.json` | 24 条中英文验收查询，含年份、会议和方向筛选用例 |
+| `data/arxiv/` | 12,000 篇 arXiv 预印本的标题、摘要、384 维向量与来源校验清单 |
 
 采集于 2026-12-02。覆盖 12 个来源，其中会议论文 663 篇、期刊文章 337 篇。2026 年 300 篇、2025 年 260 篇、2024 年 240 篇、2023 年 96 篇、2022 年 104 篇。四个方向各 250 篇，方向字段按刊会分组。同一来源、年份内优先取高被引记录，多个来源轮流取样。ACL 优先正式长文卷，ICML 只接纳对应届次的正式论文集。PVLDB 条目依据来源和篇幅筛选，投稿轨道未经逐篇核验。OpenAlex 是摘要和引用计数的来源，超链接指向原始出版页或 DOI。[CCF 第七版目录](https://www.ccf.org.cn/Academic_Evaluation/By_category/2026-03-31/870181.shtml) · [OpenAlex works 数据字段](https://help.openalex.org/data/works/attributes/)
+
+扩充数据从固定版本的 arXiv 快照按主分类和提交日期抽取。每个方向 3,000 篇，与原论文库按规范化标题去重。收录区间为 2025-09-26 至 2026-07-31，其中 2026 年 10,388 篇。原始快照地址和 SHA-256 见 `data/arxiv/manifest.json`。[arXiv 快照说明](https://huggingface.co/datasets/TheDima/arxiv-cs-2022-2026)
+
+扩充数据与向量随项目提供。复建时，使用清单中固定的快照文件和以下命令。
+
+```powershell
+python prepare_arxiv_papers.py path/to/test.jsonl
+python prepare_papers.py --dir data/arxiv --workers 4 --threads 2 --batch-size 24
+```
 
 编码采用 Multilingual E5 Small 的 INT8 ONNX 版本。论文输入为 `passage: 标题 + 摘要`，查询输入为 `query: 问题`。对有效 token 平均池化后做 L2 归一化，两端使用同一编码器。模型参数中输入上限是 512 token。模型文件 SHA-256 对照了 ONNX 仓库固定版本的 LFS 记录。[上游模型说明](https://huggingface.co/intfloat/multilingual-e5-small) · [ONNX 版本](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
 
@@ -96,6 +110,7 @@ flowchart LR
 
 - 协调节点将查询并发发到两个逻辑分片。各分片先按元数据筛选，再做局部 Top-K，最后由协调节点按距离和 ID 合并。
 - IVF-Flat 对每个分片的向量建簇。若筛选后的候选不足，探测会继续，直到找到足够候选或扫完所有簇。
+- 较大的论文或图表分片在建索引时按簇重排内存矩阵。无筛选的 IVF 请求用连续矩阵视图计算各簇的 Top-K，再合并为分片 Top-K。
 - 两个数据节点都持久化同一个写版本后才提交。单节点停机时，已同步副本可继续提供查询，写入暂时返回 HTTP 503。节点恢复后按日志补齐版本。两个节点都在同一台 Mac，协调节点为单实例。
 - 启停、数据目录与端口由 `paper-cluster.json` 管理。服务仅绑定 loopback。论文版沿用上游 Vector Atlas 的核心、配置、日志与集成测试。[原项目](https://github.com/yoke626/bigdata) · [原有本地补丁说明](PATCH.md)
 
@@ -120,6 +135,8 @@ flowchart LR
 | `GET /figures/{name}.png` | 打开或查看原始图表裁图 |
 | `POST /api/search` | 接收预编码向量，供程序检索和跑基准 |
 | `POST /api/records`、`GET/PUT/DELETE /api/records/{id}` | 向量与元数据 CRUD。写入可使用 `Idempotency-Key` |
+| `POST /api/papers/records`、`PUT /api/papers/records/{id}` | 接收标题、摘要、年份和研究方向，自动生成论文向量并保存 |
+| `GET/POST /api/system-checks` | 查询或运行隔离集群的集成测试 |
 | `GET /api/status`、`POST /api/nodes/{1|2}/{start|stop}` | 检查拓扑、提交进度和节点故障 |
 
 ```bash
@@ -132,7 +149,11 @@ curl --noproxy '*' http://127.0.0.1:8310/api/papers/search \
 
 答辩材料见[项目答辩说明](<docs/defense/Vector Atlas 课程大作业答辩说明.docx>)和[论文检索版 PPT](<docs/defense/Vector Atlas 课程答辩 论文检索版.pptx>)。
 
-结果见 [实验记录](results/README.md)、[原始 JSON](results/verification.json) 和 [性能曲线](results/performance.png)。
+页面顶部进入「数据与运行」。在「运行检查」点击「运行检查」，再展开每一项的「查看验证证据」。每项都列出通过条件和实测步骤，可展开查看发送的请求、响应状态、原始数据和耗时。故障项还能查看真实启停命令、协调节点日志、各分片的实际查询路由和协调节点重启前后的 PID。可下载本次 JSON 记录。测试运行在独立端口和临时数据库中，使用便于手算的 3 维样本。
+
+手动核验时，可在「论文管理」载入示例并添加。记下记录 ID，在右侧读出向量和元数据。修改标题或摘要后再读一次，核对向量和字段变化。最后删除这条示例并用原 ID 读取，检查 HTTP 404。也可在检索页对同一查询做故障前后对照。先运行分布式精确检索并记下结果，停止一个数据节点后用原条件重查，核对结果顺序和该分片的「副本接管」标注，随后启动节点并确认恢复可读。
+
+13,000 篇论文的 Recall@5、查询延迟和吞吐量见 [实验报告](results/README.md)、[原始测量数据](results/verification.json) 和 [性能曲线](results/paper-performance.png)。检索页右侧「性能实验记录」也展示这些指标。
 
 ```bash
 .venv/bin/python -m unittest -v test_cluster
@@ -141,3 +162,11 @@ curl --noproxy '*' http://127.0.0.1:8310/api/papers/search \
 ```
 
 验收脚本使用当前语料的两个节点，运行预热检索、并发、单节点真实停机和协调节点重启。脚本结束后恢复全部服务。用同一问题切换精确、IVF 和 `nprobe`，即可在页面观察每个分片的候选数和 Recall@5。
+
+复测吞吐量可在论文服务运行时，用项目的 Python 环境执行 `python verify_papers.py --performance-only`。该模式执行只读搜索，输出各轮总用时、每条请求的延迟、Recall@5 和每组吞吐量。
+
+在查询结果旁点击「运行对照」，同一个查询向量、数据版本和筛选条件会用于精确检索和各档 IVF。协调端在预热后逐档交错各测 20 次，展示 P50、P95 和这 20 次串行检索的吞吐量。分片计算在内存快照上分开计时，每档跑 5 组，每组 24 次取平均，再对两分片合计耗时取中位数。候选距离数是实际精排的向量数，簇中心距离属于选簇阶段。最大档以当前集合实际建出的簇数为准。
+
+当无筛选的 IVF 查询覆盖全部簇时，节点可以直接做一次全量矩阵计算，路由行会标明该路径。首次查询新的数据版本还可能需要加载快照和建立索引。分片搜索的 RPC 超时由 `search_timeout_seconds` 单独设置，状态检查继续使用 `timeout_seconds`。
+
+集群启动并完成数据同步后，会在后台加载 E5 编码器、核验快照及主分片的 IVF 索引。网页会展示预热进度，期间提交的问题会在预热完成后自动搜索。启动预热只运行一次，后续写入产生的新提交版本会在首次访问时更新相应缓存。

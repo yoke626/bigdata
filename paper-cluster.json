@@ -4,8 +4,12 @@
   "dimension": 384,
   "shard_strategy": "parity",
   "timeout_seconds": 5,
+  "search_timeout_seconds": 15,
   "data_directory": "runtime-papers",
   "papers": true,
   "paper_data": "data",
-  "paper_model": "models/e5-small"
+  "paper_supplements": ["data/arxiv"],
+  "paper_model": "models/e5-small",
+  "cpu_cores": 1,
+  "compute_threads": 1
 }

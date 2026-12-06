@@ -2,10 +2,13 @@
 
 MAX_CLUSTERS = 32
 DEFAULT_PROBES = 4
+PROBE_BATCH_SIZE = 24
+PROBE_BATCH_ROUNDS = 5
 
 
 class InvertedFile:
     def __init__(self, matrix):
+        self.packed_ids = None
         # 数据很少时只建一组，直接扫描。数据增多时，最多分成 32 组。
         count = min(MAX_CLUSTERS, max(1, len(matrix) // 16))
         if count == 1:
@@ -28,21 +31,39 @@ class InvertedFile:
         for position, label in enumerate(labels):
             self.buckets[label].append(position)
 
-    def shortlist(self, target, probes, k, cosine=False, *, eligible=None):
-        """返回候选行号及检查过的组数。符合筛选的候选不足 K 条时继续找。"""
+    def pack_order(self):
+        """返回按簇排列的行号，并将桶指向重排后的连续范围。"""
+        order, packed = [], []
+        for bucket in self.buckets:
+            start = len(order)
+            order.extend(bucket)
+            packed.append(range(start, len(order)))
+        self.buckets = packed
+        return order
+
+    def select_buckets(self, target, probes, k, cosine=False, *, eligible=None):
+        """按中心距离选择桶。符合筛选的候选不足 K 条时继续探测。"""
         if eligible is not None and not eligible:
             return [], 0
         if self.centers is None:
             positions = self.buckets[0]
-            return (positions if eligible is None else [i for i in positions if i in eligible]), 1
+            return [positions if eligible is None else [i for i in positions if i in eligible]], 1
         if cosine:
             distances = 1 - (self.unit_centers * target).sum(axis=1)
         else:
             distances = ((self.centers - target) ** 2).sum(axis=1)
-        candidates = []
+        candidates, count = [], 0
         for visited, bucket in enumerate(distances.argsort(kind="stable"), start=1):
             positions = self.buckets[bucket]
-            candidates.extend(positions if eligible is None else [i for i in positions if i in eligible])
-            if visited >= probes and len(candidates) >= k:
+            if eligible is not None:
+                positions = [i for i in positions if i in eligible]
+            if positions:
+                candidates.append(positions)
+                count += len(positions)
+            if visited >= probes and count >= k:
                 break
         return candidates, visited
+
+    def shortlist(self, target, probes, k, cosine=False, *, eligible=None):
+        buckets, visited = self.select_buckets(target, probes, k, cosine, eligible=eligible)
+        return [position for bucket in buckets for position in bucket], visited

@@ -27,7 +27,7 @@ def format_translation(source, translation):
 
 
 class MarianTranslator:
-    def __init__(self, folder):
+    def __init__(self, folder, *, threads=2):
         from onnxruntime import InferenceSession, SessionOptions
         from tokenizers import Tokenizer
 
@@ -46,7 +46,7 @@ class MarianTranslator:
         self.pad = self.tokenizer.token_to_id("<pad>")
         self.eos = self.tokenizer.token_to_id("</s>")
         options = SessionOptions()
-        options.intra_op_num_threads = 2
+        options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
         self.encoder = InferenceSession(str(paths[1]), options, providers=["CPUExecutionProvider"])
         self.decoder = InferenceSession(str(paths[2]), options, providers=["CPUExecutionProvider"])
@@ -93,10 +93,11 @@ class MarianTranslator:
 class PassageTranslation:
     """Keep one model and a bounded cache for repeated excerpts."""
 
-    def __init__(self):
+    def __init__(self, *, threads=2):
         self.lock = Lock()
         self.model = None
         self.cache = {}
+        self.threads = threads
 
     def handle(self, body):
         texts = body.get("texts")
@@ -109,7 +110,7 @@ class PassageTranslation:
             missing = list(dict.fromkeys(text for text in texts if text not in self.cache))
             if missing:
                 if self.model is None:
-                    self.model = MarianTranslator(ROOT / "models" / "opus-mt-en-zh")
+                    self.model = MarianTranslator(ROOT / "models" / "opus-mt-en-zh", threads=self.threads)
                 self.cache.update(zip(missing, self.model.translate(missing)))
             result = {"translations": [self.cache[text] for text in texts]}
             while len(self.cache) > 256:

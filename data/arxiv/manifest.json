@@ -1,0 +1,17 @@
+{
+  "source": "https://huggingface.co/datasets/TheDima/arxiv-cs-2022-2026/resolve/7576b7717c7a9b8b0f1f9113e3b9c7ea6166c5b6/test.jsonl",
+  "snapshot_sha256": "b879f8119b6d56f4ec22ea05eb977b5271152068090cb4171255ade9dd98d96d",
+  "published_from": "2025-09-26",
+  "published_through": "2026-07-31",
+  "selected_count": 12000,
+  "fields": {
+    "机器学习": 3000,
+    "自然语言处理": 3000,
+    "系统与数据库": 3000,
+    "计算机视觉": 3000
+  },
+  "years": {
+    "2026": 10388,
+    "2025": 1612
+  }
+}

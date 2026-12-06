@@ -38,7 +38,7 @@ def matrix_of(rows):
     return mat, np.linalg.norm(mat, axis=1)
 
 
-def top_k_matrix(rows, target, k, query_unit=None, matrix=None, norms=None):
+def top_k_matrix(rows, target, k, query_unit=None, matrix=None, norms=None, *, ids=None):
     """返回按 (距离, id) 升序的前 k 条。
 
     传入归一化后的查询向量时计算余弦距离，否则计算平方欧氏距离。
@@ -61,7 +61,17 @@ def top_k_matrix(rows, target, k, query_unit=None, matrix=None, norms=None):
         dist = norms ** 2 + float(q @ q) - 2.0 * dot
         dist = np.maximum(dist, 0.0)
 
-    ids = np.asarray([row["id"] for row in rows])
+    if ids is None:
+        ids = np.asarray([row["id"] for row in rows])
     # lexsort 先按距离排序。距离相等时，ID 小的排在前面。
     order = np.lexsort((ids, dist))[:k]
     return [{**rows[i], "distance": float(dist[i])} for i in order]
+
+
+def top_k_blocks(rows, target, k, query_unit, matrix, norms, ids, buckets):
+    """用连续的矩阵视图计算簇内 Top-K，再从这些候选中取分片 Top-K。"""
+    candidates = []
+    for bucket in buckets:
+        block = slice(bucket.start, bucket.stop)
+        candidates.extend(top_k_matrix(rows[block], target, k, query_unit, matrix[block], norms[block], ids=ids[block]))
+    return heapq.nsmallest(k, candidates, key=lambda row: (row["distance"], row["id"]))

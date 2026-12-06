@@ -3,11 +3,17 @@ import json
 import math
 import os
 from threading import Lock
+from time import perf_counter_ns
+
+import numpy as np
 
 from .common import check, database, shard_for
-from .ivf import InvertedFile
+from .ivf import InvertedFile, MAX_CLUSTERS, PROBE_BATCH_ROUNDS, PROBE_BATCH_SIZE
 from .papers import matches_filters
-from .ranking import matrix_of, top_k, top_k_matrix, unit_vector
+from .ranking import matrix_of, top_k, top_k_blocks, top_k_matrix, unit_vector
+
+
+IVF_PACK_MIN_ROWS = 4096
 
 
 def read_rows(db, sql, params):
@@ -19,13 +25,25 @@ def read_rows(db, sql, params):
     ]
 
 
+def build_ivf_view(rows, matrix, norms, *, packed):
+    index = InvertedFile(matrix)
+    if packed and len(rows) >= IVF_PACK_MIN_ROWS:
+        # 在建索引时重排一次。查询取得共享快照中的簇切片，不再逐次复制候选向量矩阵。
+        order = index.pack_order()
+        rows, matrix, norms = [rows[i] for i in order], matrix[order], norms[order]
+        index.packed_ids = np.fromiter((row["id"] for row in rows), dtype=np.int64, count=len(rows))
+    return rows, index, matrix, norms
+
+
 class DataNode:
     def __init__(self, cfg, index):
         self.index = index
         self.strategy = cfg.shard_strategy
+        self.resources = getattr(cfg, "resources", {})
         self.path = cfg.folder / f"node-{index + 1}.db"
         self.search_lock = Lock()
         self.search_cache = {}
+        self.count_cache = {}
         with database(self.path) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(
@@ -38,19 +56,20 @@ class DataNode:
     def search_view(self, db, query, params, body):
         """同一分片和集合的查询共用一份快照，减少重复读库和建索引。"""
         revision, shard = params[:2]
-        key = (shard, body.get("collection"))
+        collection = body.get("collection")
+        key = (shard, collection)
         with self.search_lock:
             latest, rows, index, matrix, norms = self.search_cache.get(
                 key, (-1, None, None, None, None))
             if revision != latest:
                 rows = read_rows(db, query + " ORDER BY v.id", params)
-                if body.get("collection") is None:
+                if collection is None:
                     for row in rows:
                         row["norm"] = math.hypot(*row["vector"])
                 matrix, norms = matrix_of(rows)
                 index = None
             if body.get("mode") == "ivf" and rows and index is None:
-                index = InvertedFile(matrix)
+                rows, index, matrix, norms = build_ivf_view(rows, matrix, norms, packed=collection is not None)
             if revision >= latest:
                 self.search_cache[key] = (revision, rows, index, matrix, norms)
         return rows, index, matrix, norms
@@ -80,9 +99,9 @@ class DataNode:
                 return {"applied": rev}
             applied = db.execute("SELECT rev FROM progress").fetchone()[0]
             if (method, path) == ("GET", "/health"):
-                return {"applied": applied, "index": self.index, "pid": os.getpid()}
+                return {"applied": applied, "index": self.index, "pid": os.getpid(), "resources": self.resources}
             check(
-                method == "POST" and path in ("/list", "/get", "/search", "/counts", "/feed"),
+                method == "POST" and path in ("/list", "/get", "/search", "/measure-probes", "/counts", "/feed"),
                 "接口不存在",
                 404,
             )
@@ -113,24 +132,64 @@ class DataNode:
                 operator = "=" if collection == "figure" else "!="
                 query += f" AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') {operator} 'figure'"
             if path == "/counts":
-                if body.get("count_collections"):
+                # 同一已提交版本的记录数固定，避免页面轮询反复扫描 SQLite。
+                with_figures = bool(body.get("count_collections"))
+                key = (shard, collection, with_figures)
+                cached = self.count_cache.get(key)
+                if cached and cached[0] == rev:
+                    return cached[1]
+                if with_figures:
                     count, figures = db.execute(
                         "SELECT COUNT(*), COUNT(CASE WHEN json_extract(metadata, '$.atlas_collection')"
                         " = 'figure' THEN 1 END) FROM (" + query + ")", params,
                     ).fetchone()
-                    return {"count": count, "figures": figures}
-                return {
-                    "count": db.execute("SELECT COUNT(*) FROM (" + query + ")", params).fetchone()[
-                        0
-                    ]
-                }
+                    result = {"count": count, "figures": figures}
+                else:
+                    result = {"count": db.execute("SELECT COUNT(*) FROM (" + query + ")", params).fetchone()[0]}
+                newest = self.count_cache.get(key)
+                if newest is None or rev >= newest[0]:
+                    self.count_cache[key] = (rev, result)
+                return result
             if path == "/feed":
                 page = db.execute(query + " ORDER BY v.id DESC LIMIT ?", [*params, body["limit"]])
                 return {"rows": [{"id": i, "metadata": json.loads(m)} for i, _, m in page]}
-            if path != "/search":
+            if path not in ("/search", "/measure-probes"):
                 return {"rows": read_rows(db, query, params)}
-            rows, index, matrix, norms = self.search_view(db, query, params, body)
+            options = {**body, "mode": "ivf"} if path == "/measure-probes" else body
+            view = self.search_view(db, query, params, options)
 
+        if path == "/measure-probes":
+            return self.measure_probes(view, body)
+        started = perf_counter_ns()
+        result = self.rank_view(view, body)
+        result["search"]["compute_us"] = (perf_counter_ns() - started) / 1_000
+        return result
+
+    def measure_probes(self, view, body):
+        """在同一内存快照上计时，不在每次计算之间进行 RPC。"""
+        levels = body.get("levels")
+        check(isinstance(levels, list) and 1 <= len(levels) <= 6 and all(
+            n is None or type(n) is int and 1 <= n <= MAX_CLUSTERS for n in levels
+        ) and len(set(levels)) == len(levels), "探测档位无效")
+        options = {level: {**body, "mode": "exact" if level is None else "ivf", "nprobe": level} for level in levels}
+        measurements = {level: {"nprobe": level, "samples_us": []} for level in levels}
+        for repeat in range(PROBE_BATCH_ROUNDS):
+            offset = repeat % len(levels)
+            for level in levels[offset:] + levels[:offset]:
+                mode = options[level]
+                started = perf_counter_ns()
+                for _ in range(PROBE_BATCH_SIZE):
+                    result = self.rank_view(view, mode)
+                average_us = (perf_counter_ns() - started) / (1_000 * PROBE_BATCH_SIZE)
+                measurements[level]["samples_us"].append(average_us)
+                measurements[level]["scanned"] = result["search"]["scanned"]
+                measurements[level]["probed"] = result["search"]["probed"]
+        return {"measurements": list(measurements.values())}
+
+    @staticmethod
+    def rank_view(view, body):
+        rows, index, matrix, norms = view
+        collection = body.get("collection")
         target = body["vector"]
         cosine = body.get("metric") == "cosine"
         query_unit = unit_vector(target) if cosine else None
@@ -139,19 +198,32 @@ class DataNode:
         filters = body.get("filters", {})
         eligible = {i for i, row in enumerate(rows) if matches_filters(row, filters)} if filters else None
         # 先确定允许参与排名的行，再一次计算这些行与查询的距离。
-        positions = None
+        ids = index.packed_ids if index is not None else None
+        positions = blocks = None
         if body.get("mode") == "ivf" and index is not None:
-            positions, probed = index.shortlist(query_unit if cosine else target, body["nprobe"], body["k"],
-                                                cosine, eligible=eligible)
+            query = query_unit if cosine else target
+            if collection is not None and eligible is None and (ids is not None or len(index.buckets) == 1):
+                buckets, probed = index.select_buckets(query, body["nprobe"], body["k"], cosine)
+                if probed < len(index.buckets):
+                    blocks = buckets
+                else:
+                    stats["full_scan"] = True
+            else:
+                positions, probed = index.shortlist(query, body["nprobe"], body["k"], cosine, eligible=eligible)
             stats.update(clusters=len(index.buckets), probed=probed)
         elif eligible is not None:
             positions = sorted(eligible)
         if positions is not None:
             rows = [rows[position] for position in positions]
             matrix, norms = matrix[positions], norms[positions]
+            if ids is not None:
+                ids = ids[positions]
         stats["scanned"] = len(rows)
-        if collection is None:
+        if blocks is not None:
+            stats["scanned"] = sum(map(len, blocks))
+            ranked = top_k_blocks(rows, target, body["k"], query_unit, matrix, norms, ids, blocks)
+        elif collection is None:
             ranked = top_k(rows, target, body["k"], query_unit)
         else:
-            ranked = top_k_matrix(rows, target, body["k"], query_unit, matrix=matrix, norms=norms)
+            ranked = top_k_matrix(rows, target, body["k"], query_unit, matrix=matrix, norms=norms, ids=ids)
         return {"rows": ranked, "search": stats}

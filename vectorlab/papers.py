@@ -2,13 +2,16 @@
 from collections import OrderedDict
 import hashlib
 import json
+from math import ceil
 import re
+from statistics import median
 import time
 
 import numpy as np
 
 from .common import Problem, check, encode, valid_id
-from .paper_vectors import PaperEncoder
+from .ivf import PROBE_BATCH_ROUNDS, PROBE_BATCH_SIZE
+from .paper_vectors import PaperEncoder, paper_text
 from .translation import PassageTranslation
 
 
@@ -29,6 +32,8 @@ SENTENCE_END = re.compile(r"""[。！？]+[”’」』】）]*|[.!?]+["”’')
 ABBREVIATION = re.compile(r"\b(?:(?i:e\.g|i\.e|et al|fig|eq|ref|dr|prof|vs)\.|(?:[A-Z]\.){2,})$")
 MAX_EXCERPT_CHARS = 420
 EXCERPT_CACHE_LIMIT = 4096
+PROBE_LEVELS = (1, 4, 8, 16, 32)
+PROBE_RUNS = 20
 
 
 def abstract_sentences(text):
@@ -106,6 +111,24 @@ def seed_papers(db, cfg):
     append_corpus(db, *rows)
 
 
+def seed_paper_supplements(db, cfg):
+    if not cfg.paper_supplements:
+        return
+    db.execute("CREATE TABLE IF NOT EXISTS paper_supplement_imports (digest TEXT PRIMARY KEY)")
+    for folder in cfg.paper_supplements:
+        marker = json.loads((folder / "encoding.json").read_text(encoding="utf-8"))
+        digest = marker["papers_sha256"] + ":" + marker["vectors_sha256"]
+        if db.execute("SELECT 1 FROM paper_supplement_imports WHERE digest=?", (digest,)).fetchone():
+            continue
+        rows, matrix = corpus_data(folder / "papers.jsonl", folder / "vectors.npy", marker, "papers_sha256", cfg.dim)
+        incoming = {row["id"] for row in rows}
+        for (changes,) in db.execute("SELECT rows FROM journal"):
+            if any(row["id"] in incoming for row in json.loads(changes)):
+                raise ValueError(f"扩充语料 {folder.name} 的记录 ID 和既有数据冲突")
+        append_corpus(db, rows, matrix)
+        db.execute("INSERT INTO paper_supplement_imports VALUES (?)", (digest,))
+
+
 def seed_figures(db, cfg):
     """用清单指纹识别已导入的图表，避免重启时重复写入。"""
     manifest_path = cfg.paper_data / "figure-encoding.json"
@@ -157,6 +180,15 @@ def matches_filters(row, filters):
     return all(row["metadata"].get(key) == value for key, value in filters.items())
 
 
+def search_query(body):
+    query = body.get("query")
+    check(isinstance(query, str) and 2 <= len(query.strip()) <= 300, "请输入 2–300 个字符的查询")
+    query = query.strip()
+    # 只展开完整匹配的短术语，保留较长问题中用户提供的上下文。
+    topic = " ".join(query.rstrip("。？！?!").split()).casefold()
+    return query, SHORT_TOPICS.get(TOPIC_ALIASES.get(topic, topic))
+
+
 class PaperSearch:
     """连接文本模型、筛选目录和协调节点的向量检索接口。"""
     def __init__(self, coordinator):
@@ -164,17 +196,30 @@ class PaperSearch:
         self.model = None
         self.catalog_cache = {}
         self.excerpt_cache = OrderedDict()
-        self.translation = PassageTranslation()
+        self.translation = PassageTranslation(threads=coordinator.cfg.compute_threads or 2)
 
-    def encode(self, query):
-        # 首次查询才加载模型。同一时间只允许一个请求使用编码器。
+    def encode(self, text, *, query=True):
+        # 启动预热和查询共用编码器，同一时间只处理一次推理。
         with self.coordinator.encoder_lock:
             if self.model is None:
                 try:
-                    self.model = PaperEncoder(self.coordinator.cfg.paper_model)
+                    cfg = self.coordinator.cfg
+                    self.model = PaperEncoder(cfg.paper_model, threads=cfg.compute_threads or 4)
                 except (OSError, ImportError, ValueError, RuntimeError) as exc:
                     raise Problem(503, "文本模型不可用，请按 README 安装依赖与模型") from exc
-            return self.model.encode([query], query=True)[0].tolist()
+            return self.model.encode([text], query=query)[0].tolist()
+
+    def paper_record(self, body, *, new=False):
+        """用录入的标题与摘要生成与论文库兼容的向量。"""
+        title, abstract, field, year = (body.get(key) for key in ("title", "abstract", "field", "year"))
+        check(isinstance(title, str) and 2 <= len(title.strip()) <= 300, "标题须为 2–300 个字符")
+        check(isinstance(abstract, str) and 10 <= len(abstract.strip()) <= 4000, "摘要须为 10–4000 个字符")
+        check(isinstance(field, str) and 1 <= len(field.strip()) <= 80, "研究方向须为 1–80 个字符")
+        check(type(year) is int and 1900 <= year <= 2100, "年份须为 1900–2100 的整数")
+        metadata = {"title": title.strip(), "abstract": abstract.strip(), "year": year, "field": field.strip()}
+        if new:
+            metadata.update(venue="自录论文", venue_name="自录论文", venue_type="manual")
+        return {"metadata": metadata, "vector": self.encode(paper_text(metadata), query=False)}
 
     def add_excerpts(self, rows, vector, collection, highlight, include_excerpts):
         """在排名完成后选取原文片段，重复查询时复用句子向量。"""
@@ -238,6 +283,81 @@ class PaperSearch:
         self.catalog_cache[collection] = result
         return result
 
+    def compare_probes(self, body, collection="paper"):
+        """固定查询向量、提交版本与筛选条件，预热后交错测量每档 IVF。"""
+        query, expanded = search_query(body)
+        filters = paper_filters(body, collection)
+        coordinator = self.coordinator
+        vector = self.encode(expanded or query)
+        revision = coordinator.head()
+        k = 5
+        oracle, _ = coordinator.search(vector, k, revision, {"mode": "single", "metric": "cosine"},
+                                       filters, collection=collection)
+        expected = {row["id"] for row in oracle}
+        deadline = time.monotonic() + 20
+
+        def trial(probes):
+            check(time.monotonic() < deadline, "对照测量超时，请检查节点后重试", 503)
+            options = {"mode": "exact" if probes is None else "ivf", "metric": "cosine"}
+            if probes is not None:
+                options["nprobe"] = probes
+            started = time.perf_counter_ns()
+            rows, routes = coordinator.search(vector, k, revision, options, filters, collection=collection)
+            elapsed = (time.perf_counter_ns() - started) / 1_000_000
+            return rows[:k], routes, elapsed
+
+        _, warmed, _ = trial(1)
+        most_clusters = max(route["clusters"] for route in warmed)
+        check(most_clusters > 0, "当前集合暂无可测量的 IVF 簇", 409)
+        levels = [None, *sorted({min(level, most_clusters) for level in PROBE_LEVELS})]
+        samples = {level: [] for level in levels}
+        route_keys = [(route["shard"], route["node"], route["replica"]) for route in warmed]
+        for level in levels:
+            if level != 1:
+                trial(level)
+        for repeat in range(PROBE_RUNS):
+            offset = repeat % len(levels)
+            for level in levels[offset:] + levels[:offset]:
+                rows, routes, elapsed = trial(level)
+                check([(r["shard"], r["node"], r["replica"]) for r in routes] == route_keys,
+                      "测量期间分片路由发生变化，请重新比较", 409)
+                recall = len(expected & {row["id"] for row in rows}) / len(expected) if expected else None
+                samples[level].append({
+                    "search_ms": elapsed,
+                    "scanned": sum(route["scanned"] for route in routes),
+                    "recall": recall,
+                })
+
+        node_measurements = []
+        for shard, node, _ in route_keys:
+            try:
+                result = coordinator.call(node - 1, "/measure-probes", {
+                    "shard": shard, "rev": revision, "collection": collection, "vector": vector,
+                    "filters": filters, "k": k, "metric": "cosine", "levels": levels,
+                })
+            except Problem as exc:
+                if exc.status == 404:
+                    raise Problem(503, "请重启数据节点以使用分片内批量测量") from exc
+                raise
+            node_measurements.append((shard, {row["nprobe"]: row for row in result["measurements"]}))
+
+        measurements = []
+        for level, sample in samples.items():
+            per_shard = [{"shard": shard, **entries[level]} for shard, entries in node_measurements]
+            compute = [sum(values) for values in zip(*(row["samples_us"] for row in per_shard))]
+            elapsed = sorted(row["search_ms"] for row in sample)
+            scanned = sum(row["scanned"] for row in per_shard)
+            check(all(row["scanned"] == scanned for row in sample), "测量期间候选范围变化，请重新比较", 409)
+            measurements.append({
+                "nprobe": level, "compute_p50_us": round(median(compute), 1),
+                "search_p50_ms": round(median(elapsed), 3), "search_p95_ms": round(elapsed[ceil(.95 * len(elapsed)) - 1], 3),
+                "scanned": scanned, "recall": sample[0]["recall"], "shards": per_shard,
+                "search_samples_ms": [round(row["search_ms"], 3) for row in sample],
+            })
+        return {"query": query, "revision": revision, "repeats": PROBE_RUNS, "k": k,
+                "batch_size": PROBE_BATCH_SIZE, "batch_rounds": PROBE_BATCH_ROUNDS,
+                "measurements": measurements}
+
     def search(self, body, collection="paper"):
         """先编码问题，再检索。校验模式还会用同一版本做一次全量扫描。"""
         coordinator = self.coordinator
@@ -251,12 +371,7 @@ class PaperSearch:
         check(type(highlight) is bool, "highlight 须为布尔值")
         include_excerpts = body.get("include_excerpts", False)
         check(type(include_excerpts) is bool, "include_excerpts 须为布尔值")
-        query = body.get("query")
-        check(isinstance(query, str) and 2 <= len(query.strip()) <= 300, "请输入 2–300 个字符的查询")
-        query = query.strip()
-        # 只展开完整匹配的短术语，保留较长问题中用户提供的上下文。
-        topic = " ".join(query.rstrip("。？！?!").split()).casefold()
-        expanded_query = SHORT_TOPICS.get(TOPIC_ALIASES.get(topic, topic))
+        query, expanded_query = search_query(body)
         started = time.perf_counter()
         vector = self.encode(expanded_query or query)
         encoded = time.perf_counter()

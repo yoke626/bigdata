@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vector Atlas · 数据与运行</title>
+  <link rel="stylesheet" href="/papers.css">
+  <link rel="stylesheet" href="/operations.css">
+  <script defer src="/operations.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="wrap bar-inner operations-bar">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Vector Atlas</a>
+      <a class="back-search" href="/">返回检索</a>
+      <span id="ops-cluster" class="connection" role="status"><i></i>读取集群状态</span>
+    </div>
+  </header>
+  <main class="wrap operations">
+    <header class="operations-head">
+      <h1>数据与运行</h1>
+      <div class="operation-tabs" aria-label="操作页面">
+        <a href="#records" data-pane="records" aria-current="page">论文管理</a>
+        <a href="#checks" data-pane="checks">运行检查</a>
+      </div>
+    </header>
+
+    <section id="records" aria-label="论文管理" class="records-layout">
+      <div class="panel op-panel">
+        <div class="op-heading">
+          <h2 id="editor-title">录入论文</h2>
+          <button type="button" id="fill-paper" class="node-button">载入示例</button>
+        </div>
+        <p class="op-note">系统根据标题和摘要生成向量，并将向量与元数据一起保存。</p>
+        <form id="paper-form">
+          <label>标题<input id="paper-title" required minlength="2" maxlength="300"></label>
+          <div class="paper-fields">
+            <label>年份<input id="paper-year" required type="number" min="1900" max="2100"></label>
+            <label>研究方向<input id="paper-field" required maxlength="80" list="paper-fields"></label>
+            <datalist id="paper-fields"><option value="机器学习"><option value="自然语言处理"><option value="计算机视觉"><option value="系统与数据库"></datalist>
+          </div>
+          <label>摘要<textarea id="paper-abstract" required minlength="10" maxlength="4000" rows="7"></textarea></label>
+          <div class="op-actions">
+            <button type="submit" id="add-paper" class="primary">添加论文</button>
+            <button type="submit" id="save-paper" class="primary" hidden>保存修改</button>
+            <button type="button" id="new-paper" class="op-button" hidden>新建记录</button>
+            <button type="button" id="delete-paper" class="delete-paper" hidden>删除记录</button>
+          </div>
+        </form>
+        <p id="paper-message" class="op-message" role="status"></p>
+      </div>
+
+      <div class="panel op-panel">
+        <h2>按 ID 查询</h2>
+        <form id="lookup-form" class="lookup-form">
+          <label class="visually-hidden" for="paper-id">记录 ID</label>
+          <input id="paper-id" required inputmode="numeric" pattern="[0-9]+" maxlength="16" placeholder="输入记录 ID">
+          <button type="submit" id="lookup-paper" class="op-button">读取</button>
+        </form>
+        <p id="lookup-message" class="op-message" role="status"></p>
+        <section id="record-preview" aria-label="记录内容" hidden>
+          <dl id="record-facts" class="record-facts"></dl>
+          <details><summary>查看元数据</summary><pre id="record-metadata"></pre></details>
+          <details><summary>查看完整向量</summary><pre id="record-vector"></pre></details>
+        </section>
+      </div>
+    </section>
+
+    <section id="checks" aria-label="运行检查" hidden>
+      <div class="panel op-panel">
+        <div class="op-heading">
+          <h2>集成测试</h2>
+          <div class="check-actions">
+            <a id="download-checks" href="/api/system-checks" download="vector-atlas-system-checks.json" hidden>下载本次记录</a>
+            <button type="button" id="run-checks" class="primary">运行检查</button>
+          </div>
+        </div>
+        <p class="op-note">点击运行后，展开每项的验证证据，核对通过条件、实际请求和返回值。</p>
+        <p class="op-note">测试在独立临时集群使用 3 维样本，当前论文库可继续使用。</p>
+        <p id="check-message" class="op-message" role="status"></p>
+        <p id="check-environment" class="check-environment" hidden></p>
+        <ul id="check-list" class="check-list"></ul>
+        <details id="check-log" hidden><summary>查看测试输出</summary><pre id="check-output"></pre></details>
+      </div>
+      <div class="panel op-panel deploy-panel">
+        <h2>本机启停</h2>
+        <dl class="deploy-list">
+          <div><dt>集群配置</dt><dd><code>paper-cluster.json</code></dd></div>
+          <div><dt>Windows</dt><dd>启动 <code>start-paper.cmd</code> · 停止 <code>stop-paper.cmd</code></dd></div>
+          <div><dt>macOS</dt><dd>启动 <code>start.command</code> · 停止 <code>stop.command</code></dd></div>
+        </dl>
+        <a href="/#verification">查看当前节点与分片 ↗</a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

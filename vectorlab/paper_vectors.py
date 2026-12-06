@@ -8,7 +8,7 @@ class PaperEncoder:
     """论文、图表、原文摘录和查询共用 E5 模型。"""
     dimension = 384
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, *, threads: int = 4):
         from onnxruntime import InferenceSession, SessionOptions, disable_telemetry_events
         from tokenizers import Tokenizer
 
@@ -21,7 +21,7 @@ class PaperEncoder:
         self.tokenizer.enable_truncation(max_length=512)
         self.tokenizer.enable_padding()
         options = SessionOptions()
-        options.intra_op_num_threads = 4
+        options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
         self.session = InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
         self.inputs = [item.name for item in self.session.get_inputs()]

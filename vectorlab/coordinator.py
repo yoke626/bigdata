@@ -1,6 +1,7 @@
 """协调节点接收客户端请求，把查询和写入转发给两个数据节点。"""
 import hashlib
 import json
+import logging
 import math
 import mimetypes
 import re
@@ -14,11 +15,16 @@ from .common import ROOT, Problem, check, database, encode, news_k, rpc, shard_f
 from .experiments import NewsExperiments
 from .ivf import DEFAULT_PROBES, MAX_CLUSTERS
 from .news_vectors import NewsEncoder
-from .papers import ASSET_NAME, PaperSearch, collection_of, matches_filters, paper_filters, seed_figures, seed_papers
+from .papers import (ASSET_NAME, PaperSearch, collection_of, matches_filters, paper_filters,
+                     seed_figures, seed_paper_supplements, seed_papers)
 from .ranking import top_k, top_k_matrix, unit_vector
+from .system_checks import SystemChecks
+
+LOG = logging.getLogger(__name__)
 
 PAPER_FILES = {
     "/": "papers.html", "/papers.js": "papers.js", "/papers.css": "papers.css",
+    "/operations": "operations.html", "/operations.js": "operations.js", "/operations.css": "operations.css",
     "/topology.js": "topology.js",
     "/vendor/three/three.module.min.js": "vendor/three/three.module.min.js",
     "/vendor/three/three.core.min.js": "vendor/three/three.core.min.js",
@@ -46,6 +52,8 @@ class Coordinator:
         self.local_cache = (-1, {})
         self.experiments = NewsExperiments(self) if cfg.news else None
         self.papers = PaperSearch(self) if cfg.papers else None
+        self.system_checks = SystemChecks(cfg.folder) if self.papers else None
+        self.warmup = {"state": "waiting"} if self.papers else None
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.path = cfg.folder / "coordinator.db"
         with database(self.path) as db:
@@ -66,6 +74,7 @@ class Coordinator:
                 if not db.execute("SELECT 1 FROM journal LIMIT 1").fetchone():
                     seed_papers(db, cfg)
                 seed_figures(db, cfg)
+                seed_paper_supplements(db, cfg)
         self.stopping = threading.Event()
         self.worker = threading.Thread(target=self.maintenance, daemon=True)
         self.worker.start()
@@ -78,7 +87,8 @@ class Coordinator:
         self.pool.shutdown()
 
     def call(self, n, path, body=None):
-        return rpc(self.cfg.nodes[n], path, body, token=self.cfg.token, timeout=self.cfg.timeout)
+        timeout = self.cfg.search_timeout if path in ("/search", "/measure-probes") else self.cfg.timeout
+        return rpc(self.cfg.nodes[n], path, body, token=self.cfg.token, timeout=timeout)
 
     def head(self):
         """返回最新的已提交版本号。每次查询只取一次这个值。"""
@@ -106,8 +116,43 @@ class Coordinator:
                 with self.lock:
                     self.synchronize()
             except Problem:
-                pass
+                if self.warmup and self.warmup["state"] == "waiting":
+                    self.warmup = {"state": "deferred"}
+            else:
+                if (self.warmup and self.warmup["state"] in ("waiting", "deferred")
+                        and not self.stopping.is_set()):
+                    try:
+                        self.warm_paper_search()
+                    except Exception:
+                        self.warmup = {"state": "incomplete"}
+                        LOG.exception("paper search warmup failed")
             self.stopping.wait(1.5)
+
+    def warm_paper_search(self):
+        """同步完成后预热文本模型、核验快照和两个分片的检索缓存。"""
+        revision = self.head()
+        if not revision:
+            return
+        started = time.perf_counter()
+        self.warmup = {"state": "model", "revision": revision}
+        try:
+            vector = self.papers.encode("vector retrieval from paper titles and abstracts")
+            if self.stopping.is_set():
+                return
+            self.warmup = {"state": "index", "revision": revision}
+            rows = self.local_view(revision)
+            collections = {collection_of(row) for row in rows.values()}
+            options = {"mode": "ivf", "metric": "cosine", "nprobe": 1}
+            for collection in sorted(collections):
+                if self.stopping.is_set():
+                    return
+                self.search(vector, 1, revision, options, collection=collection)
+        except Problem as exc:
+            self.warmup = {"state": "incomplete", "revision": revision}
+            LOG.warning("paper search warmup rev=%s: %s", revision, exc)
+        else:
+            self.warmup = {"state": "ready", "revision": revision,
+                           "elapsed_ms": round((time.perf_counter() - started) * 1000)}
 
     def read_shard(self, shard, path, payload):
         """优先访问该分片的主节点。主节点暂不可用时，试另一个节点的副本。"""
@@ -118,7 +163,10 @@ class Coordinator:
             except Problem as exc:
                 if exc.status != 503:
                     raise
-        raise Problem(503, f"分片 {shard} 的两个副本均不可读取，请恢复节点后重试")
+                if path == "/search":
+                    LOG.warning("search mode=%s nprobe=%s revision=%s shard=%s node=%s failed: %s",
+                                payload.get("mode"), payload.get("nprobe"), payload.get("rev"), shard, n + 1, exc)
+        raise Problem(503, f"分片 {shard} 的主副本均未能响应，请查看节点状态后重试")
 
     def read_record(self, ident, revision):
         """先用 ID 定位分片，再读取该版本中的一条记录。"""
@@ -284,7 +332,7 @@ class Coordinator:
         return {"vector": vector, "metadata": {"text": text.strip(), "source": source.strip() or "手动录入",
                                                "date": published, "terms": terms}}
 
-    def mutate(self, method, record_id, body, key, *, auto_id=False, merge_metadata=False):
+    def mutate(self, method, record_id, body, key, *, auto_id=False, merge_metadata=False, fingerprint=None):
         """校验一次新增、修改或删除，再把它写入版本日志并同步。"""
         ident = None if auto_id else valid_id(record_id)
         row = {"id": ident}
@@ -296,7 +344,9 @@ class Coordinator:
                 "元数据须为不超过 16 KB 的 JSON 对象",
             )
             check(not self.papers or collection_of(row) == "paper", "当前接口仅接受论文记录")
-        canonical = json.dumps([method, row], sort_keys=True, separators=(",", ":"))
+        # 文本录入以用户实际提交的字段为准，避免推理产生的浮点差异影响重试。
+        content = [method, row] if fingerprint is None else [method, "paper_text", ident, fingerprint]
+        canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         check(key is None or 1 <= len(key) <= 128, "请求标识长度须为 1–128")
         with self.lock:
@@ -350,7 +400,8 @@ class Coordinator:
             try:
                 health = self.call(n, "/health")
                 applied = health["applied"]
-                state.update(online=True, applied=applied, ready=applied >= head, pid=health["pid"])
+                state.update(online=True, applied=applied, ready=applied >= head, pid=health["pid"],
+                             resources=health.get("resources", {}))
                 if state["ready"]:
                     for key, shard in (("primary", n), ("replica", 1 - n)):
                         counts = self.call(n, "/counts", {"shard": shard, "rev": head,
@@ -374,10 +425,12 @@ class Coordinator:
             "revision": head,
             "pending": pending,
             "port": self.cfg.port,
+            "resources": getattr(self.cfg, "resources", {}),
             "count": ready[0]["primary"] + ready[0]["replica"] if ready else None,
         }
         if self.cfg.papers:
             result["figure_count"] = ready[0]["figure_primary"] + ready[0]["figure_replica"] if ready else None
+            result["warmup"] = self.warmup
         return result
 
     def control(self, number, action):
@@ -414,14 +467,31 @@ class Coordinator:
         """根据请求的方法和路径选择要执行的操作。"""
         assets = PAPER_FILES if self.papers else NEWS_FILES
         if self.papers:
+            if path == "/api/system-checks":
+                if method == "POST":
+                    return self.system_checks.start()
+                if method == "GET":
+                    return self.system_checks.status()
             if (method, path) == ("POST", "/api/papers/translate"):
                 return self.papers.translation.handle(body)
+            if (method, path) == ("POST", "/api/papers/records"):
+                record = self.papers.paper_record(body, new=True)
+                return self.mutate(method, None, record, headers.get("Idempotency-Key"),
+                                   auto_id=True, fingerprint=record["metadata"])
+            edit_paper = re.fullmatch(r"/api/papers/records/([0-9]+)", path)
+            if method == "PUT" and edit_paper:
+                ident = valid_id(int(edit_paper[1]))
+                record = self.papers.paper_record(body)
+                return self.mutate(method, ident, record, headers.get("Idempotency-Key"),
+                                   merge_metadata=True, fingerprint=record["metadata"])
             # 论文和图表使用同一套查询代码，集合参数决定在哪个索引里搜。
             for resource, collection in (("papers", "paper"), ("figures", "figure")):
                 if (method, path) == ("GET", f"/api/{resource}/catalog"):
                     return self.papers.catalog(collection)
                 if (method, path) == ("POST", f"/api/{resource}/search"):
                     return self.papers.search(body, collection)
+                if (method, path) == ("POST", f"/api/{resource}/compare-probes"):
+                    return self.papers.compare_probes(body, collection)
             if method == "GET" and path.startswith("/figures/"):
                 name = path.removeprefix("/figures/")
                 check(ASSET_NAME.fullmatch(name), "图表资源不存在", 404)

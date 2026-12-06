@@ -4,11 +4,12 @@ import argparse
 import sys
 import time
 
-from vectorlab.common import DEFAULT_CONFIG, Config, Handler, Problem, Server, rpc
+from vectorlab.common import DEFAULT_CONFIG, Config, Handler, Problem, Server, constrain_process, rpc
 
 
 def serve(cfg, role, port):
     """子进程从这里开始运行。协调节点和数据节点使用同一个 HTTP 外壳。"""
+    cfg.resources = constrain_process(cfg)
     with Server(("127.0.0.1", port), Handler) as server:
         server.cfg, server.role = cfg, role
         server.internal = role != "coordinator"
@@ -49,10 +50,10 @@ def main():
     if (cfg.news and args.command in ("start", "serve") and
             not (cfg.folder / "news.jsonl").exists() and not (cfg.folder / "coordinator.db").exists()):
         sys.exit("Prepare the corpus first: python prepare_news.py --config " + str(cfg.path))
-    if cfg.papers and args.command == "start" and not all(
-        (cfg.paper_data / name).is_file() for name in ("papers.jsonl", "vectors.npy", "encoding.json")
-    ):
-        sys.exit("论文向量文件未就绪，请先运行 prepare_papers.py")
+    if cfg.papers and args.command == "start":
+        for folder in (cfg.paper_data, *cfg.paper_supplements):
+            if not all((folder / name).is_file() for name in ("papers.jsonl", "vectors.npy", "encoding.json")):
+                sys.exit(f"论文向量文件未就绪，请先运行 prepare_papers.py --dir {folder}")
 
     if args.command == "serve":
         if not args.role:
@@ -71,7 +72,7 @@ def main():
             print(f"{role:<12} {port}  {'online' if running else 'offline'}")
         elif args.command == "start" and not running:
             proc = cfg.launch(role)
-            for _ in range(60):
+            for _ in range(max(120, int(cfg.timeout * 20))):
                 time.sleep(0.1)
                 if is_running(cfg, role, port):
                     print(f"Started {role} on {port}")

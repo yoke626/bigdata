@@ -1,1 +1,4 @@
 * text=auto
+data/papers.jsonl text eol=lf
+data/figures.jsonl text eol=lf
+data/arxiv/papers.jsonl text eol=lf

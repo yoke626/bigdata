@@ -1,0 +1,13 @@
+{
+  "model": "intfloat/multilingual-e5-small",
+  "onnx": "Xenova/multilingual-e5-small/onnx/model_quantized.onnx",
+  "shape": [
+    12000,
+    384
+  ],
+  "dtype": "float32",
+  "papers_sha256": "417dbae235614f5711c369499e52215013d9d699cc9c5e9f98e68ed1e9fc343e",
+  "vectors_sha256": "cbcf6965a9ee0f4c4532d1cc76e94f19cfd1d46d1e32ec43a2f4ef5beb0bbbeb",
+  "model_sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+  "tokenizer_sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+}
