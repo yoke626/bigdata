@@ -1,4 +1,4 @@
-"""导入论文和图表。把网页上的文字问题交给向量检索。"""
+"""导入论文，把网页上的文字问题交给向量检索。"""
 from collections import OrderedDict
 import hashlib
 import json
@@ -15,7 +15,6 @@ from .paper_vectors import PaperEncoder, paper_text
 from .translation import PassageTranslation
 
 
-ASSET_NAME = re.compile(r"[a-z0-9-]+\.png")
 SHORT_TOPICS = {
     "微调": "Model fine-tuning: adapting pretrained models to downstream tasks with full or parameter-efficient fine-tuning",
     "大模型微调": "Fine-tuning large language models with supervised or parameter-efficient methods",
@@ -79,10 +78,10 @@ def best_excerpt(text, spans, scores):
     }
 
 
-def corpus_data(text_path, vector_path, manifest, text_hash_key, dimension):
+def corpus_data(text_path, vector_path, manifest, dimension):
     """校验记录和向量来自同一次生成，然后按行读取。"""
     text_data = text_path.read_bytes()
-    if (hashlib.sha256(text_data).hexdigest() != manifest[text_hash_key] or
+    if (hashlib.sha256(text_data).hexdigest() != manifest["papers_sha256"] or
             hashlib.sha256(vector_path.read_bytes()).hexdigest() != manifest["vectors_sha256"]):
         raise ValueError(f"{text_path.name} 与向量清单不一致")
     records = [json.loads(line) for line in text_data.splitlines() if line.strip()]
@@ -107,7 +106,7 @@ def append_corpus(db, records, matrix):
 def seed_papers(db, cfg):
     marker = json.loads((cfg.paper_data / "encoding.json").read_text())
     rows = corpus_data(cfg.paper_data / "papers.jsonl", cfg.paper_data / "vectors.npy",
-                       marker, "papers_sha256", cfg.dim)
+                       marker, cfg.dim)
     append_corpus(db, *rows)
 
 
@@ -120,7 +119,7 @@ def seed_paper_supplements(db, cfg):
         digest = marker["papers_sha256"] + ":" + marker["vectors_sha256"]
         if db.execute("SELECT 1 FROM paper_supplement_imports WHERE digest=?", (digest,)).fetchone():
             continue
-        rows, matrix = corpus_data(folder / "papers.jsonl", folder / "vectors.npy", marker, "papers_sha256", cfg.dim)
+        rows, matrix = corpus_data(folder / "papers.jsonl", folder / "vectors.npy", marker, cfg.dim)
         incoming = {row["id"] for row in rows}
         for (changes,) in db.execute("SELECT rows FROM journal"):
             if any(row["id"] in incoming for row in json.loads(changes)):
@@ -129,48 +128,18 @@ def seed_paper_supplements(db, cfg):
         db.execute("INSERT INTO paper_supplement_imports VALUES (?)", (digest,))
 
 
-def seed_figures(db, cfg):
-    """用清单指纹识别已导入的图表，避免重启时重复写入。"""
-    manifest_path = cfg.paper_data / "figure-encoding.json"
-    if not manifest_path.exists():
-        return
-    manifest = json.loads(manifest_path.read_text())
-    db.execute("CREATE TABLE IF NOT EXISTS figure_imports (digest TEXT PRIMARY KEY)")
-    digest = manifest["figures_sha256"] + ":" + manifest["vectors_sha256"]
-    if db.execute("SELECT 1 FROM figure_imports WHERE digest=?", (digest,)).fetchone():
-        return
-    rows, matrix = corpus_data(cfg.paper_data / "figures.jsonl", cfg.paper_data / "figure-vectors.npy",
-                               manifest, "figures_sha256", cfg.dim)
-    for row in rows:
-        name = row["image"]
-        if (row["atlas_collection"] != "figure" or not ASSET_NAME.fullmatch(name)
-                or not (cfg.paper_data / "figures" / name).is_file()):
-            raise ValueError(f"无效的图表资源 {name}")
-    incoming = {row["id"] for row in rows}
-    for (changes,) in db.execute("SELECT rows FROM journal"):
-        for item in json.loads(changes):
-            if item["id"] in incoming and "vector" in item and collection_of(item) != "figure":
-                raise ValueError("图表 ID 与既有论文记录冲突")
-    append_corpus(db, rows, matrix)
-    db.execute("INSERT INTO figure_imports VALUES (?)", (digest,))
+def is_paper(row):
+    """以前导入的图表可能还在历史日志中。"""
+    return row["metadata"].get("atlas_collection") != "figure"
 
 
-def collection_of(row):
-    return "figure" if row["metadata"].get("atlas_collection") == "figure" else "paper"
-
-
-def paper_filters(body, collection="paper"):
+def paper_filters(body):
     """验证筛选条件。方向、年份和会刊名属于描述记录的元数据。"""
     value = body.get("filters", {})
-    allowed = {"year", "venue", "field"}
-    if collection == "figure":
-        allowed.add("figure_type")
-    check(isinstance(value, dict) and set(value) <= allowed, "筛选字段无效")
+    check(isinstance(value, dict) and set(value) <= {"year", "venue", "field"}, "筛选字段无效")
     for key, term in value.items():
         if key == "year":
             check(type(term) is int and 1900 <= term <= 2100, "年份须为有效整数")
-        elif key == "figure_type":
-            check(term in ("figure", "table"), "图表类型须为 figure 或 table")
         else:
             check(isinstance(term, str) and 1 <= len(term) <= 80, "筛选文本长度须为 1–80")
     return value
@@ -194,7 +163,7 @@ class PaperSearch:
     def __init__(self, coordinator):
         self.coordinator = coordinator
         self.model = None
-        self.catalog_cache = {}
+        self.catalog_cache = None
         self.excerpt_cache = OrderedDict()
         self.translation = PassageTranslation(threads=coordinator.cfg.compute_threads or 2)
 
@@ -221,21 +190,19 @@ class PaperSearch:
             metadata.update(venue="自录论文", venue_name="自录论文", venue_type="manual")
         return {"metadata": metadata, "vector": self.encode(paper_text(metadata), query=False)}
 
-    def add_excerpts(self, rows, vector, collection, highlight, include_excerpts):
+    def add_excerpts(self, rows, vector, highlight, include_excerpts):
         """在排名完成后选取原文片段，重复查询时复用句子向量。"""
-        fields = ("caption", "context", "title") if collection == "figure" else ("abstract", "title")
         entries = []
         for row in rows:
-            for source in fields:
-                if source != "abstract" and not highlight:
-                    continue
+            source = "abstract"
+            text = row["metadata"].get(source)
+            if highlight and (not isinstance(text, str) or not text.strip()):
+                source = "title"
                 text = row["metadata"].get(source)
-                if not isinstance(text, str) or not text.strip():
-                    continue
-                spans = [(0, len(text))] if source == "title" else abstract_sentences(text)
-                entries.append((row, source, text, spans, [text[start:end] for start, end in spans]))
-                if collection == "paper":
-                    break
+            if not isinstance(text, str) or not text.strip():
+                continue
+            spans = [(0, len(text))] if source == "title" else abstract_sentences(text)
+            entries.append((row, source, text, spans, [text[start:end] for start, end in spans]))
         if not entries:
             return
 
@@ -259,40 +226,36 @@ class PaperSearch:
             excerpt = best_excerpt(text, spans, scores)
             if include_excerpts and source == "abstract":
                 row["excerpt"] = excerpt
-            previous = row.get("highlight")
-            if highlight and (previous is None or excerpt["similarity"] > previous["similarity"]):
+            if highlight:
                 row["highlight"] = {**excerpt, "source": source}
 
-    def catalog(self, collection="paper"):
+    def catalog(self):
         """统计当前版本的记录数，并返回可供网页选择的筛选项。"""
         revision = self.coordinator.head()
-        cached = self.catalog_cache.get(collection)
+        cached = self.catalog_cache
         if cached and cached["revision"] == revision:
             return cached
         records = self.coordinator.local_view(revision)
-        metadata = [r["metadata"] for r in records.values() if collection_of(r) == collection]
+        metadata = [r["metadata"] for r in records.values()]
         venues = {r["venue"]: r.get("venue_name") or r["venue"] for r in metadata
                   if isinstance(r.get("venue"), str)}
         years = sorted({r["year"] for r in metadata if type(r.get("year")) is int}, reverse=True)
         fields = sorted({r["field"] for r in metadata if isinstance(r.get("field"), str)})
         result = {"venues": dict(sorted(venues.items())), "years": years, "fields": fields,
                   "count": len(metadata), "revision": revision}
-        if collection == "figure":
-            result["source_count"] = len({row["paper_key"] for row in metadata
-                                          if isinstance(row.get("paper_key"), str)})
-        self.catalog_cache[collection] = result
+        self.catalog_cache = result
         return result
 
-    def compare_probes(self, body, collection="paper"):
+    def compare_probes(self, body):
         """固定查询向量、提交版本与筛选条件，预热后交错测量每档 IVF。"""
         query, expanded = search_query(body)
-        filters = paper_filters(body, collection)
+        filters = paper_filters(body)
         coordinator = self.coordinator
         vector = self.encode(expanded or query)
         revision = coordinator.head()
         k = 5
         oracle, _ = coordinator.search(vector, k, revision, {"mode": "single", "metric": "cosine"},
-                                       filters, collection=collection)
+                                       filters)
         expected = {row["id"] for row in oracle}
         deadline = time.monotonic() + 20
 
@@ -302,13 +265,13 @@ class PaperSearch:
             if probes is not None:
                 options["nprobe"] = probes
             started = time.perf_counter_ns()
-            rows, routes = coordinator.search(vector, k, revision, options, filters, collection=collection)
+            rows, routes = coordinator.search(vector, k, revision, options, filters)
             elapsed = (time.perf_counter_ns() - started) / 1_000_000
             return rows[:k], routes, elapsed
 
         _, warmed, _ = trial(1)
         most_clusters = max(route["clusters"] for route in warmed)
-        check(most_clusters > 0, "当前集合暂无可测量的 IVF 簇", 409)
+        check(most_clusters > 0, "论文库暂无可测量的 IVF 簇", 409)
         levels = [None, *sorted({min(level, most_clusters) for level in PROBE_LEVELS})]
         samples = {level: [] for level in levels}
         route_keys = [(route["shard"], route["node"], route["replica"]) for route in warmed]
@@ -332,7 +295,7 @@ class PaperSearch:
         for shard, node, _ in route_keys:
             try:
                 result = coordinator.call(node - 1, "/measure-probes", {
-                    "shard": shard, "rev": revision, "collection": collection, "vector": vector,
+                    "shard": shard, "rev": revision, "vector": vector,
                     "filters": filters, "k": k, "metric": "cosine", "levels": levels,
                 })
             except Problem as exc:
@@ -358,13 +321,13 @@ class PaperSearch:
                 "batch_size": PROBE_BATCH_SIZE, "batch_rounds": PROBE_BATCH_ROUNDS,
                 "measurements": measurements}
 
-    def search(self, body, collection="paper"):
+    def search(self, body):
         """先编码问题，再检索。校验模式还会用同一版本做一次全量扫描。"""
         coordinator = self.coordinator
         k = body.get("k", 5)
         check(type(k) is int and 1 <= k <= 50, "K 须为 1–50 的整数")
         options = coordinator.search_options({"metric": "cosine", **body})
-        filters = paper_filters(body, collection)
+        filters = paper_filters(body)
         verify = body.get("verify", False)
         check(type(verify) is bool, "verify 须为布尔值")
         highlight = body.get("highlight", False)
@@ -376,7 +339,7 @@ class PaperSearch:
         vector = self.encode(expanded_query or query)
         encoded = time.perf_counter()
         rev = coordinator.head()
-        rows, routes = coordinator.search(vector, k, rev, options, filters, collection=collection)
+        rows, routes = coordinator.search(vector, k, rev, options, filters)
         elapsed = time.perf_counter()
         displayed = [
             {key: value for key, value in row.items() if key != "vector"}
@@ -391,7 +354,7 @@ class PaperSearch:
             result["query_expansion"] = {"input": query, "encoded": expanded_query}
         if verify:
             expected, _ = coordinator.search(vector, k, rev, {"mode": "single", "metric": options["metric"]},
-                                             filters, collection=collection)
+                                             filters)
             oracle = [row["id"] for row in expected]
             actual = [row["id"] for row in displayed]
             result["verification"] = {
@@ -400,7 +363,7 @@ class PaperSearch:
             }
         if highlight or include_excerpts:
             explaining = time.perf_counter()
-            self.add_excerpts(displayed, vector, collection, highlight, include_excerpts)
+            self.add_excerpts(displayed, vector, highlight, include_excerpts)
             elapsed_ms = round((time.perf_counter() - explaining) * 1000, 3)
             if highlight:
                 result["highlight_ms"] = elapsed_ms

@@ -2,16 +2,16 @@
 
 const byId = (name) => document.getElementById(name);
 const queryInput = byId("query");
-// 保存当前检索的种类，以及需要在节点切换后重新执行的查询。
+// 保存需要在节点切换后重新执行的查询。
 let searchBusy = false;
 let clusterBusy = false;
 let probeBusy = false;
 let lastSearch = null;
 let retrySearch = null;
 let queuedSearch = null;
+let reactionTimer;
 let pendingTranslations = [];
 let translationWork = null;
-let collection = "paper";
 let clusterState = null;
 let clusterStatusKnown = false;
 let latestRoute = null;
@@ -20,31 +20,6 @@ let topology = null;
 let catalogRevision = null;
 let catalogRequest = 0;
 let catalogLoading = false;
-
-const views = {
-  paper: {
-    path: "papers", title: "从问题出发，找到论文",
-    intro: "用中文或英文描述研究问题，检索相关论文的标题与摘要。",
-    submit: "搜索论文", noun: "论文",
-    placeholder: "例如，参数高效微调（PEFT、LoRA）怎样降低训练开销？",
-    examples: [
-      ["大模型微调", "参数高效微调 PEFT、LoRA 和 adapters 怎样降低大语言模型的训练开销？"],
-      ["扩散模型", "Which papers use diffusion models for image or video generation?"],
-      ["向量索引", "How do vector indexes handle continuous updates and filtered queries?"]
-    ],
-  },
-  figure: {
-    path: "figures", title: "找到论文里的实验图表",
-    intro: "用图注和实验说明做检索，点开原图、原表或对应的 PDF 页。",
-    submit: "搜索图表", noun: "实验图表",
-    placeholder: "例如，向量索引持续写入时，查询延迟如何变化？",
-    examples: [
-      ["SSD 向量索引", "SSD 向量索引持续写入时的查询延迟，OdinANN 在 SIFT100M 上的表现"],
-      ["H100 性能", "FlashAttention-3 在 H100 上的 FP16 BF16 前向速度与序列长度"],
-      ["记忆消融", "Memory-R1 消融实验：移除 Memory Manager 和 Answer Agent 的影响"]
-    ],
-  },
-};
 
 function element(tag, className, value) {
   const node = document.createElement(tag);
@@ -118,7 +93,7 @@ function highlightText(node, text, highlight) {
 }
 
 function highlightPreview(highlight) {
-  const sources = { title: "标题", abstract: "摘要", caption: "图表说明", context: "实验说明" };
+  const sources = { title: "标题", abstract: "摘要" };
   const preview = element("div", "passage-preview");
   let location = sources[highlight.source];
   if (highlight.source !== "title" && highlight.first_sentence != null) {
@@ -186,47 +161,6 @@ function resultSource(source) {
   return label;
 }
 
-function figureCard(figure, distance, highlight, source) {
-  const article = element("article", "paper figure-card");
-  const label = `${figure.figure_type === "table" ? "表" : "图"} ${figure.number}`;
-  const head = element("div", "paper-head");
-  head.append(element("span", "venue", label), element("span", "", `PDF 第 ${figure.page} 页`),
-    element("span", "", `${figure.venue} · ${figure.year}`),
-    element("span", "", `整体相似度 ${(1 - distance).toFixed(3)}`));
-  if (source) head.append(resultSource(source));
-  const title = element("h3", "paper-title");
-  title.append(externalLink(figure.title, figure.url));
-  article.append(head, title);
-  const actions = element("div", "figure-actions");
-  if (typeof figure.image === "string" && /^[a-z0-9-]+\.png$/.test(figure.image)) {
-    const url = `/figures/${figure.image}`;
-    const preview = element("a", "figure-preview");
-    preview.href = url;
-    preview.target = "_blank";
-    preview.rel = "noopener";
-    preview.setAttribute("aria-label", `打开${label}的原始裁图`);
-    const img = document.createElement("img");
-    img.alt = `${label}，${figure.title}`;
-    img.loading = "lazy";
-    img.src = url;
-    preview.append(img);
-    article.append(preview);
-    const original = element("a", "", `${figure.figure_type === "table" ? "查看原表" : "查看原图"} ↗`);
-    original.href = url;
-    original.target = "_blank";
-    original.rel = "noopener";
-    actions.append(original);
-  }
-  actions.append(externalLink(`跳到 PDF 第 ${figure.page} 页 ↗`, figure.pdf_url));
-  const context = element("details", "figure-context");
-  context.append(element("summary", "", `查看实验说明 · PDF 第 ${figure.context_page} 页`),
-    highlightText(element("p"), figure.context || "", highlight?.source === "context" ? highlight : null));
-  if (highlight) article.append(highlightPreview(highlight));
-  article.append(highlightText(element("p", "figure-caption"), figure.caption || "",
-    highlight?.source === "caption" ? highlight : null), actions, context);
-  return article;
-}
-
 function showResult(result, sent) {
   const list = byId("results");
   list.replaceChildren();
@@ -241,15 +175,10 @@ function showResult(result, sent) {
     expansion.replaceChildren(element("strong", "", `查询扩展 · ${input}`), " → ", english);
   }
   const note = byId("ranking-note");
-  const indexedText = sent.collection === "figure" ? "图表说明、实验说明与论文标题" : "论文标题与摘要";
-  note.textContent = `排序使用${indexedText}的整体向量。高亮片段在检索后单独评分，供你核对原文。`;
+  note.textContent = "排序使用论文标题与摘要的整体向量。高亮片段在检索后单独评分，供你核对原文。";
   note.hidden = !result.rows.some((row) => row.highlight);
-  if (!result.rows.length) message(`没有符合条件的${views[sent.collection].noun}。可以放宽筛选条件。`);
+  if (!result.rows.length) message("没有符合条件的论文。可以放宽筛选条件。");
   for (const { metadata: paper, distance, highlight, source } of result.rows) {
-    if (sent.collection === "figure") {
-      list.append(figureCard(paper, distance, highlight, source));
-      continue;
-    }
     const article = element("article", "paper");
     const head = element("div", "paper-head");
     const preprint = paper.venue_type === "preprint";
@@ -298,8 +227,19 @@ function showResult(result, sent) {
   loadTranslations(list);
 }
 
+function setSearchReaction(state) {
+  clearTimeout(reactionTimer);
+  const laughing = byId("search-laughing");
+  byId("search-thinking").hidden = state !== "thinking";
+  laughing.hidden = state !== "laughing";
+  if (state === "laughing") {
+    reactionTimer = setTimeout(() => { laughing.hidden = true; }, 2400);
+  }
+}
+
 async function search(sent) {
   if (searchBusy || probeBusy) return;
+  setSearchReaction("thinking");
   if (waitingForWarmup()) {
     queuedSearch = sent;
     setRetrySearch();
@@ -314,24 +254,21 @@ async function search(sent) {
   byId("submit").textContent = "检索中…";
   message(lastSearch ? "正在检索新结果，下方暂时显示上一次结果。" : "正在检索两个分片，首次 IVF 查询可能需要建索引…");
   try {
-    const { collection: type, ...body } = sent;
-    const result = await api(`/api/${views[type].path}/search`, body, AbortSignal.timeout(45000));
-    // 如果用户已切到另一类检索，就丢弃这次迟到的结果。
-    if (type !== collection) return;
+    const result = await api("/api/papers/search", sent, AbortSignal.timeout(45000));
     clearResults();
     lastSearch = sent;
     message("");
     showResult(result, sent);
+    setSearchReaction("laughing");
   } catch (error) {
-    if (sent.collection === collection) {
-      const detail = error.name === "TimeoutError" ? "等待协调节点响应超时" : error.message;
-      const previous = lastSearch ? "。下方保留上一次成功的结果" : "";
-      message(`本次查询未完成 · ${detail}${previous}`, true);
-      setRetrySearch(sent);
-    }
+    setSearchReaction();
+    const detail = error.name === "TimeoutError" ? "等待协调节点响应超时" : error.message;
+    const previous = lastSearch ? "。下方保留上一次成功的结果" : "";
+    message(`本次查询未完成 · ${detail}${previous}`, true);
+    setRetrySearch(sent);
   } finally {
     setSearchControlsDisabled(false);
-    submitLabel();
+    byId("submit").textContent = "搜索论文 ↗";
     searchBusy = false;
   }
 }
@@ -342,7 +279,7 @@ function setSearchControlsDisabled(disabled) {
 
 function requeryAfterOptionChange() {
   const previous = queuedSearch || retrySearch || lastSearch;
-  if (previous?.collection === collection && previous.query === queryInput.value.trim()) {
+  if (previous?.query === queryInput.value.trim()) {
     byId("search-form").requestSubmit();
   }
 }
@@ -365,9 +302,10 @@ function showWarmup() {
   if (queuedSearch && !waitingForWarmup()) {
     const sent = queuedSearch;
     queuedSearch = null;
-    if (sent.collection === collection && sent.query === queryInput.value.trim()) {
+    if (sent.query === queryInput.value.trim()) {
       void search(sent);
     } else {
+      setSearchReaction();
       message(lastSearch ? "" : "可以开始搜索。");
     }
   }
@@ -432,7 +370,7 @@ async function compareProbes() {
   status.textContent = "正在预热并重复测量…";
   try {
     await translationWork;
-    const report = await api(`/api/${views[sent.collection].path}/compare-probes`, {
+    const report = await api("/api/papers/compare-probes", {
       query: sent.query, filters: sent.filters,
     }, AbortSignal.timeout(35000));
     if (lastSearch !== sent) return;
@@ -468,7 +406,7 @@ function showCluster() {
     ? latestRoute.routes.filter((route) => nodes.some((node) => node.node === route.node && node.ready))
     : [];
   const pane = byId("node-list");
-  const signature = JSON.stringify([port, nodes, resources, clusterBusy, probeBusy, collection, routes]);
+  const signature = JSON.stringify([port, nodes, resources, clusterBusy, probeBusy, routes]);
   if (pane.dataset.signature === signature) return;
   pane.dataset.signature = signature;
   pane.replaceChildren();
@@ -476,7 +414,6 @@ function showCluster() {
   coordinator.append(element("strong", "", "协调节点"), element("span", "node-data", `:${port} · 在线${cpuLabel(resources)}`));
   pane.append(coordinator);
 
-  const countPrefix = collection === "figure" ? "figure_" : "";
   const topologyNodes = nodes.map((node) => {
     const group = element("div", "node-group");
     const row = element("div", "node-line");
@@ -501,7 +438,7 @@ function showCluster() {
       const copy = element("div", "shard-copy");
       copy.dataset.state = state;
       copy.dataset.shard = shard;
-      const count = node[countPrefix + (replica ? "replica" : "primary")];
+      const count = node[replica ? "replica" : "primary"];
       const countLabel = Number.isInteger(count) && node.ready ? ` · ${count.toLocaleString("zh-CN")} 条` : "";
       copy.append(element("strong", "", `分片 ${shard} · ${replica ? "副本" : "主分片"}`),
         element("span", "", copyLabels[state] + countLabel));
@@ -531,7 +468,7 @@ async function refreshCluster() {
     byId("revision").textContent = `提交版本 ${state.revision}${pending}`;
     showCluster();
     showWarmup();
-    if (!catalogLoading && state.revision !== catalogRevision) void loadCatalog(collection);
+    if (!catalogLoading && state.revision !== catalogRevision) void loadCatalog();
   } catch (error) {
     if (request !== clusterRequest) return;
     clusterStatusKnown = true;
@@ -569,26 +506,20 @@ async function controlNode(number, action) {
   }
 }
 
-async function loadCatalog(type) {
+async function loadCatalog() {
   const request = ++catalogRequest;
   catalogLoading = true;
   try {
-    const path = `/api/${views[type].path}/catalog`;
+    const path = "/api/papers/catalog";
     let catalog = await api(path);
     for (let i = 0; !catalog.count && i < 10 && request === catalogRequest; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       catalog = await api(path);
     }
-    if (request !== catalogRequest || type !== collection) return;
+    if (request !== catalogRequest) return;
     catalogRevision = catalog.revision;
-    const years = catalog.years;
-    if (type === "figure") {
-      byId("collection").textContent = catalog.count ? `实验图表库 · ${catalog.count} 项 · ${catalog.source_count} 篇论文` : "实验图表库 · 暂无图表";
-    } else {
-      byId("collection").textContent = years.length ? `计算机论文库 · ${catalog.count.toLocaleString("zh-CN")} 篇 · ${years.at(-1)}–${years[0]}` : "计算机论文库 · 同步中";
-    }
     for (const [id, values] of Object.entries({
-      venue: Object.keys(catalog.venues), year: years, field: catalog.fields
+      venue: Object.keys(catalog.venues), year: catalog.years, field: catalog.fields
     })) {
       const select = byId(id);
       const previous = select.value;
@@ -601,47 +532,10 @@ async function loadCatalog(type) {
       if (values.some((value) => String(value) === previous)) select.value = previous;
     }
   } catch (error) {
-    if (request === catalogRequest && type === collection) message(error.message, true);
+    if (request === catalogRequest) message(error.message, true);
   } finally {
     if (request === catalogRequest) catalogLoading = false;
   }
-}
-
-function submitLabel() {
-  byId("submit").textContent = `${views[collection].submit} ↗`;
-}
-
-function showCollection(type) {
-  collection = type;
-  queuedSearch = null;
-  const view = views[type];
-  byId("hero-title").textContent = view.title;
-  byId("intro").textContent = view.intro;
-  byId("collection").textContent = type === "figure" ? "实验图表库" : "计算机论文库";
-  queryInput.placeholder = view.placeholder;
-  submitLabel();
-  byId("results-heading").textContent = type === "figure" ? "图表检索结果" : "检索结果";
-  byId("figure-type-label").hidden = type !== "figure";
-  byId("figure_type").value = "";
-  clearResults();
-  lastSearch = null;
-  message(`输入一个问题，查看最相似的 5 ${type === "figure" ? "项实验图表" : "篇论文"}。`);
-  for (const id of ["year", "venue", "field"]) {
-    const select = byId(id);
-    select.options.length = 1;
-  }
-  for (const item of document.querySelectorAll("[data-collection]")) {
-    if (item.tagName === "BUTTON") item.setAttribute("aria-pressed", String(item.dataset.collection === type));
-    else if (item.dataset.collection === type) item.setAttribute("aria-current", "true");
-    else item.removeAttribute("aria-current");
-  }
-  const buttons = Array.from(document.querySelectorAll("[data-query]"));
-  view.examples.forEach(([label, text], i) => {
-    buttons[i].textContent = label;
-    buttons[i].dataset.query = text;
-  });
-  loadCatalog(type);
-  refreshCluster();
 }
 
 function benchmarkTable(caption, firstColumn, k, rows, firstValue) {
@@ -688,13 +582,12 @@ byId("search-form").addEventListener("submit", (event) => {
     return;
   }
   const filters = {};
-  const keys = collection === "figure" ? ["venue", "year", "field", "figure_type"] : ["venue", "year", "field"];
-  for (const key of keys) {
+  for (const key of ["venue", "year", "field"]) {
     const value = byId(key).value;
     if (value) filters[key] = key === "year" ? Number(value) : value;
   }
   const mode = byId("mode").value;
-  search({ collection, query, filters, mode, nprobe: Number(byId("nprobe").value), verify: true, highlight: true });
+  search({ query, filters, mode, nprobe: Number(byId("nprobe").value), verify: true, highlight: true });
 });
 
 document.querySelectorAll("[data-query]").forEach((button) => {
@@ -711,23 +604,8 @@ byId("nprobe").onchange = requeryAfterOptionChange;
 byId("retry-search").onclick = () => { if (retrySearch) void search(retrySearch); };
 byId("compare-probes").onclick = compareProbes;
 
-document.querySelectorAll("[data-collection]").forEach((button) => {
-  button.onclick = (event) => {
-    event.preventDefault();
-    const type = button.dataset.collection;
-    if (type !== collection) {
-      history.pushState(null, "", type === "figure" ? "#figures" : "#search");
-      showCollection(type);
-    }
-    if (button.tagName === "A") byId("search").scrollIntoView();
-  };
-});
-window.addEventListener("hashchange", () => {
-  if (!["#search", "#figures", ""].includes(location.hash)) return;
-  const type = location.hash === "#figures" ? "figure" : "paper";
-  if (type !== collection) showCollection(type);
-});
-showCollection(location.hash === "#figures" ? "figure" : "paper");
+loadCatalog();
+refreshCluster();
 import("/topology.js").then(({ mountTopology }) => {
   topology = mountTopology(byId("cluster-topology"));
   delete byId("node-list").dataset.signature;

@@ -10,37 +10,30 @@
 <body>
   <header class="bar">
     <div class="wrap bar-inner">
-      <a class="brand" href="/" aria-label="Vector Atlas 首页"><span class="mark" aria-hidden="true"></span>Vector Atlas</a>
-      <nav aria-label="页面导航" class="paper-nav"><a href="#search" data-collection="paper">论文检索</a><a href="#figures" data-collection="figure">实验图表</a><a href="#verification">系统验证</a><a class="operations-link" href="/operations">数据与运行</a></nav>
+      <a class="brand" href="/" aria-label="Hakimi Atlas 首页"><img class="brand-icon" src="/brand-icon.jpg" alt="" width="38" height="36">Hakimi Atlas</a>
+      <nav aria-label="页面导航" class="paper-nav"><a href="#search" aria-current="page">论文检索</a><a class="operations-link" href="/operations">数据与运行</a></nav>
       <span id="header-status" class="connection"><i></i>连接集群</span>
     </div>
   </header>
   <main class="wrap">
     <section id="search" class="hero" aria-labelledby="hero-title">
-      <p id="collection" class="collection">计算机论文库</p>
       <h1 id="hero-title">从问题出发，找到论文</h1>
-      <p id="intro" class="intro">用中文或英文描述研究问题，检索相关论文的标题与摘要。</p>
-      <div class="search-types" role="group" aria-label="检索内容">
-        <button type="button" data-collection="paper" aria-pressed="true">搜论文</button>
-        <button type="button" data-collection="figure" aria-pressed="false">搜实验图表</button>
-      </div>
       <form id="search-form" class="search-form">
         <label class="visually-hidden" for="query">检索问题</label>
         <div class="query-wrap">
           <span class="magnifier" aria-hidden="true"></span>
-          <input required id="query" type="search" minlength="2" maxlength="300" placeholder="例如，参数高效微调（PEFT、LoRA）怎样降低训练开销？">
+          <input required id="query" type="search" minlength="2" maxlength="300" placeholder="例如：LoRA 如何节省显存？">
           <button id="submit" class="primary" type="submit">搜索论文 <span aria-hidden="true">↗</span></button>
         </div>
-        <div class="examples"><span>试试</span>
+        <div class="examples"><span>示例</span>
           <button type="button" data-query="参数高效微调 PEFT、LoRA 和 adapters 怎样降低大语言模型的训练开销？">大模型微调</button>
           <button type="button" data-query="Which papers use diffusion models for image or video generation?">扩散模型</button>
           <button type="button" data-query="How do vector indexes handle continuous updates and filtered queries?">向量索引</button>
         </div>
-        <div class="filters">
+        <div class="filters" role="group" aria-label="检索设置">
           <label>研究方向<select id="field"><option value="">全部方向</option></select></label>
           <label>会议或期刊<select id="venue"><option value="">全部来源</option></select></label>
           <label>发表年份<select id="year"><option value="">全部年份</option></select></label>
-          <label id="figure-type-label" hidden>图表类型<select id="figure_type"><option value="">全部图表</option><option value="figure">实验图</option><option value="table">实验表</option></select></label>
           <label>检索模式<select id="mode"><option value="exact">分布式精确</option><option value="ivf">IVF 近似</option></select></label>
           <label id="probe-label" hidden>探测簇数<select id="nprobe"><option>1</option><option selected>4</option><option>8</option><option>16</option><option>32</option></select></label>
         </div>
@@ -49,7 +42,14 @@
     </section>
     <div class="workspace">
       <section class="results" aria-labelledby="results-heading">
-        <div class="section-head"><h2 id="results-heading">检索结果</h2><span id="timing"></span></div>
+        <div class="section-head results-header">
+          <div class="results-title">
+            <h2 id="results-heading">检索结果</h2>
+            <img id="search-thinking" class="search-reaction" src="/search-thinking.jpg" width="38" height="38" alt="" hidden>
+            <img id="search-laughing" class="search-reaction" src="/search-laughing.jpg" width="38" height="38" alt="" hidden>
+          </div>
+          <span id="timing"></span>
+        </div>
         <p id="query-expansion" class="query-expansion" hidden></p>
         <p id="ranking-note" class="ranking-note" hidden></p>
         <p id="message" class="message" role="status">输入一个问题，查看最相似的 5 篇论文。</p>

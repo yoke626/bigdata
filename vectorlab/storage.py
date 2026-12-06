@@ -39,6 +39,7 @@ class DataNode:
     def __init__(self, cfg, index):
         self.index = index
         self.strategy = cfg.shard_strategy
+        self.papers = cfg.papers
         self.resources = getattr(cfg, "resources", {})
         self.path = cfg.folder / f"node-{index + 1}.db"
         self.search_lock = Lock()
@@ -54,24 +55,22 @@ class DataNode:
             db.execute("INSERT OR IGNORE INTO progress VALUES (1,0)")
 
     def search_view(self, db, query, params, body):
-        """同一分片和集合的查询共用一份快照，减少重复读库和建索引。"""
+        """同一分片的查询共用一份快照，减少重复读库和建索引。"""
         revision, shard = params[:2]
-        collection = body.get("collection")
-        key = (shard, collection)
         with self.search_lock:
             latest, rows, index, matrix, norms = self.search_cache.get(
-                key, (-1, None, None, None, None))
+                shard, (-1, None, None, None, None))
             if revision != latest:
                 rows = read_rows(db, query + " ORDER BY v.id", params)
-                if collection is None:
+                if not self.papers:
                     for row in rows:
                         row["norm"] = math.hypot(*row["vector"])
                 matrix, norms = matrix_of(rows)
                 index = None
             if body.get("mode") == "ivf" and rows and index is None:
-                rows, index, matrix, norms = build_ivf_view(rows, matrix, norms, packed=collection is not None)
+                rows, index, matrix, norms = build_ivf_view(rows, matrix, norms, packed=self.papers)
             if revision >= latest:
-                self.search_cache[key] = (revision, rows, index, matrix, norms)
+                self.search_cache[shard] = (revision, rows, index, matrix, norms)
         return rows, index, matrix, norms
 
     def handle(self, method, path, body, headers):
@@ -126,29 +125,18 @@ class DataNode:
                 + " GROUP BY id) SELECT v.id, v.vector, v.metadata FROM versions v "
                 "JOIN latest USING(id,rev) WHERE v.vector IS NOT NULL"
             )
-            collection = body.get("collection")
-            if collection is not None:
-                # 早期论文没有集合字段，按论文处理。这样旧数据可以直接继续使用。
-                operator = "=" if collection == "figure" else "!="
-                query += f" AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') {operator} 'figure'"
+            if self.papers and path != "/get":
+                # 历史图表不参与计数和检索，内部按 ID 读取时仍检查 ID 是否占用。
+                query += " AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') != 'figure'"
             if path == "/counts":
                 # 同一已提交版本的记录数固定，避免页面轮询反复扫描 SQLite。
-                with_figures = bool(body.get("count_collections"))
-                key = (shard, collection, with_figures)
-                cached = self.count_cache.get(key)
+                cached = self.count_cache.get(shard)
                 if cached and cached[0] == rev:
                     return cached[1]
-                if with_figures:
-                    count, figures = db.execute(
-                        "SELECT COUNT(*), COUNT(CASE WHEN json_extract(metadata, '$.atlas_collection')"
-                        " = 'figure' THEN 1 END) FROM (" + query + ")", params,
-                    ).fetchone()
-                    result = {"count": count, "figures": figures}
-                else:
-                    result = {"count": db.execute("SELECT COUNT(*) FROM (" + query + ")", params).fetchone()[0]}
-                newest = self.count_cache.get(key)
+                result = {"count": db.execute("SELECT COUNT(*) FROM (" + query + ")", params).fetchone()[0]}
+                newest = self.count_cache.get(shard)
                 if newest is None or rev >= newest[0]:
-                    self.count_cache[key] = (rev, result)
+                    self.count_cache[shard] = (rev, result)
                 return result
             if path == "/feed":
                 page = db.execute(query + " ORDER BY v.id DESC LIMIT ?", [*params, body["limit"]])
@@ -186,10 +174,8 @@ class DataNode:
                 measurements[level]["probed"] = result["search"]["probed"]
         return {"measurements": list(measurements.values())}
 
-    @staticmethod
-    def rank_view(view, body):
+    def rank_view(self, view, body):
         rows, index, matrix, norms = view
-        collection = body.get("collection")
         target = body["vector"]
         cosine = body.get("metric") == "cosine"
         query_unit = unit_vector(target) if cosine else None
@@ -202,7 +188,7 @@ class DataNode:
         positions = blocks = None
         if body.get("mode") == "ivf" and index is not None:
             query = query_unit if cosine else target
-            if collection is not None and eligible is None and (ids is not None or len(index.buckets) == 1):
+            if self.papers and eligible is None and (ids is not None or len(index.buckets) == 1):
                 buckets, probed = index.select_buckets(query, body["nprobe"], body["k"], cosine)
                 if probed < len(index.buckets):
                     blocks = buckets
@@ -222,7 +208,7 @@ class DataNode:
         if blocks is not None:
             stats["scanned"] = sum(map(len, blocks))
             ranked = top_k_blocks(rows, target, body["k"], query_unit, matrix, norms, ids, blocks)
-        elif collection is None:
+        elif not self.papers:
             ranked = top_k(rows, target, body["k"], query_unit)
         else:
             ranked = top_k_matrix(rows, target, body["k"], query_unit, matrix=matrix, norms=norms, ids=ids)
