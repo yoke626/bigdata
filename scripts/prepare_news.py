@@ -1,4 +1,4 @@
-"""Prepare the research corpus once, before starting the news cluster."""
+"""启动新闻集群前，先准备供实验使用的新闻语料。"""
 import argparse
 import json
 import os
@@ -14,7 +14,7 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.preprocessing import normalize
 from threadpoolctl import threadpool_limits
 
-from vectorlab.common import DEFAULT_CONFIG
+from vectorlab.common import DEFAULT_CONFIG, config_path
 from vectorlab.news_vectors import MODEL_FILE, make_vectorizer, salient_terms, save_encoder
 
 REVISION = "96beb31d311a8180d4e30e1b50eed0b91a2f1d14"
@@ -30,11 +30,12 @@ def main():
     parser.add_argument("--restore-model", action="store_true", help="Fit again and validate against the existing corpus")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args()
-    cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
+    path = config_path(args.config)
+    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     dim = cfg["dimension"]
     if not cfg.get("news") or args.limit <= dim:
         parser.error("Use a news configuration and a limit greater than dimension")
-    folder = args.config.resolve().parent / cfg["data_directory"]
+    folder = path.parent / cfg["data_directory"]
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / "news.jsonl"
     if args.restore_model:
@@ -63,7 +64,7 @@ def main():
             text = row["text"] or ""
             if row["tau"] is None or str(row["tau"].year) != NEWS_YEAR:
                 continue
-            # A text at the source cap may have been clipped before publication.
+            # 正文达到数据源的长度上限，说明原文可能已被截断。
             if len(text) >= SOURCE_TEXT_CAP:
                 continue
             records.append({"text": text, "source": str(row["f_source"]), "date": str(row["tau"]),

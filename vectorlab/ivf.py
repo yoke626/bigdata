@@ -8,6 +8,7 @@ PROBE_BATCH_ROUNDS = 5
 
 class InvertedFile:
     def __init__(self, matrix):
+        # packed_ids 只在存储层重排行序后设置，记录重排后的行号对应哪个论文 ID。
         self.packed_ids = None
         # 数据很少时只建一组，直接扫描。数据增多时，最多分成 32 组。
         count = min(MAX_CLUSTERS, max(1, len(matrix) // 16))
@@ -26,7 +27,7 @@ class InvertedFile:
         self.centers = model.cluster_centers_
         norms = np.linalg.norm(self.centers, axis=1)
         self.unit_centers = self.centers / np.where(norms == 0, 1, norms)[:, None]
-        # 每组只保存原矩阵中的行号，精排时读取对应的原始向量。
+        # 每个桶对应一个簇。桶里记录的是矩阵行号，精排时再读对应的原始向量。
         self.buckets = [[] for _ in range(count)]
         for position, label in enumerate(labels):
             self.buckets[label].append(position)
@@ -52,6 +53,7 @@ class InvertedFile:
             distances = 1 - (self.unit_centers * target).sum(axis=1)
         else:
             distances = ((self.centers - target) ** 2).sum(axis=1)
+        # 用簇中心决定探测顺序。真正的论文距离在选完候选后逐条计算。
         candidates, count = [], 0
         for visited, bucket in enumerate(distances.argsort(kind="stable"), start=1):
             positions = self.buckets[bucket]
@@ -60,6 +62,7 @@ class InvertedFile:
             if positions:
                 candidates.append(positions)
                 count += len(positions)
+            # 至少尝试 probes 个簇。筛选后不足 K 条时，继续尝试剩余簇。
             if visited >= probes and count >= k:
                 break
         return candidates, visited

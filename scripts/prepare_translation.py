@@ -1,10 +1,11 @@
-"""Download the pinned English-to-Chinese translation model for offline use."""
+"""下载固定版本的英译中模型，供本机离线翻译使用。"""
 import hashlib
 from pathlib import Path
 from urllib.request import urlopen
+from vectorlab.common import ROOT
 
 
-MODEL = Path(__file__).resolve().parent / "models" / "opus-mt-en-zh"
+MODEL = ROOT / "models" / "opus-mt-en-zh"
 SOURCE = "https://huggingface.co/Xenova/opus-mt-en-zh/resolve/046f55aec303cdee3e0318604406d4df20f1e8ea/"
 FILES = {
     "tokenizer.json": "d0c7da27056e8f42adce9e76d8e792e5daa64e15f5acd2e7aabf0121877dd4c1",

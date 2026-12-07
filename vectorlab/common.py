@@ -15,7 +15,19 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG = ROOT / "news-cluster.json"
+CONFIG_DIR = ROOT / "config"
+DEFAULT_CONFIG = CONFIG_DIR / "news-cluster.json"
+NEWS_HASH_CONFIG = CONFIG_DIR / "news-hash-cluster.json"
+PAPER_CONFIG = CONFIG_DIR / "paper-cluster.json"
+
+
+def config_path(path):
+    """兼容原来的根目录配置名。自定义配置仍从它自己的目录解析数据路径。"""
+    path = Path(path).resolve()
+    if (path.parent == ROOT and not path.exists()
+            and path.name in (DEFAULT_CONFIG.name, NEWS_HASH_CONFIG.name, PAPER_CONFIG.name)):
+        return CONFIG_DIR / path.name
+    return path
 
 
 class Problem(Exception):
@@ -45,7 +57,7 @@ def shard_for(ident, strategy):
 class Config:
     """从 JSON 读取端口、向量维度和数据目录。"""
     def __init__(self, path):
-        self.path = Path(path).resolve()
+        self.path = config_path(path)
         data = json.loads(self.path.read_text(encoding="utf-8-sig"))
         self.port = data["coordinator"]
         self.nodes = data["nodes"]
@@ -173,6 +185,7 @@ def rpc(port, path, body=None, *, method=None, token=None, timeout=2):
             raise Problem(response.status, result.get("error", "节点请求失败"))
         return result
     except TimeoutError as exc:
+        # 和连接失败一样，超时表示当前节点不可用。分片查询收到 503 后可以改读副本。
         raise Problem(503, f"端口 {port} 的服务在 {timeout:g} 秒内未响应") from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
         raise Problem(503, f"无法读取端口 {port} 的服务响应") from exc

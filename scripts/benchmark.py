@@ -1,4 +1,4 @@
-"""Measure end-to-end search against independent exhaustive ground truth."""
+"""用独立的全量检索作为基准，测量系统查询的端到端性能。"""
 
 import argparse
 import json
@@ -12,6 +12,15 @@ from datetime import datetime
 from pathlib import Path
 
 from vectorlab.common import DEFAULT_CONFIG, Config, Problem, ROOT, rpc
+
+
+def latency_percentiles(values):
+    """三套新闻实验共用口径。P95 是升序样本中第 ceil(0.95 × N) 个。"""
+    ordered = sorted(values)
+    return {
+        "p50_ms": statistics.median(ordered) if ordered else None,
+        "p95_ms": ordered[math.ceil(len(ordered) * 0.95) - 1] if ordered else None,
+    }
 
 
 def run():
@@ -32,7 +41,7 @@ def run():
         parser.error("The dataset must contain at least K records")
     rng = random.Random(2026)
     queries = [[rng.random() for _ in range(cfg.dim)] for _ in range(args.queries)]
-    # Compute ground truth in the client, without node searches, routing or result merging.
+    # 客户端对所有向量逐一计算距离，独立得出用于校验的排名。
     truth = [
         [
             r["id"]
@@ -76,14 +85,12 @@ def run():
                 raw = list(pool.map(query, range(len(queries))))
             elapsed = time.perf_counter() - start
             good = [r for r in raw if "error" not in r]
-            times = sorted(r["ms"] for r in good)
             summary = {
                 "clients": clients,
                 "repeat": rep,
                 "errors": len(raw) - len(good),
                 "recall": statistics.mean(r["recall"] for r in good) if good else None,
-                "p50_ms": statistics.median(times) if good else None,
-                "p95_ms": times[math.ceil(len(times) * 0.95) - 1] if good else None,
+                **latency_percentiles(r["ms"] for r in good),
                 "qps": len(good) / elapsed,
                 "elapsed_seconds": elapsed,
             }

@@ -78,8 +78,9 @@ def best_excerpt(text, spans, scores):
     }
 
 
-def corpus_data(text_path, vector_path, manifest, dimension):
+def corpus_data(folder, manifest, dimension):
     """校验记录和向量来自同一次生成，然后按行读取。"""
+    text_path, vector_path = folder / "papers.jsonl", folder / "vectors.npy"
     text_data = text_path.read_bytes()
     if (hashlib.sha256(text_data).hexdigest() != manifest["papers_sha256"] or
             hashlib.sha256(vector_path.read_bytes()).hexdigest() != manifest["vectors_sha256"]):
@@ -104,10 +105,8 @@ def append_corpus(db, records, matrix):
 
 
 def seed_papers(db, cfg):
-    marker = json.loads((cfg.paper_data / "encoding.json").read_text())
-    rows = corpus_data(cfg.paper_data / "papers.jsonl", cfg.paper_data / "vectors.npy",
-                       marker, cfg.dim)
-    append_corpus(db, *rows)
+    marker = json.loads((cfg.paper_data / "encoding.json").read_text(encoding="utf-8"))
+    append_corpus(db, *corpus_data(cfg.paper_data, marker, cfg.dim))
 
 
 def seed_paper_supplements(db, cfg):
@@ -119,7 +118,7 @@ def seed_paper_supplements(db, cfg):
         digest = marker["papers_sha256"] + ":" + marker["vectors_sha256"]
         if db.execute("SELECT 1 FROM paper_supplement_imports WHERE digest=?", (digest,)).fetchone():
             continue
-        rows, matrix = corpus_data(folder / "papers.jsonl", folder / "vectors.npy", marker, cfg.dim)
+        rows, matrix = corpus_data(folder, marker, cfg.dim)
         incoming = {row["id"] for row in rows}
         for (changes,) in db.execute("SELECT rows FROM journal"):
             if any(row["id"] in incoming for row in json.loads(changes)):
@@ -254,8 +253,8 @@ class PaperSearch:
         vector = self.encode(expanded or query)
         revision = coordinator.head()
         k = 5
-        oracle, _ = coordinator.search(vector, k, revision, {"mode": "single", "metric": "cosine"},
-                                       filters)
+        # 每档 IVF 用同一个快照和全量扫描结果计算 Recall@5。
+        oracle, _ = coordinator.search(vector, k, revision, {"mode": "single", "metric": "cosine"}, filters)
         expected = {row["id"] for row in oracle}
         deadline = time.monotonic() + 20
 
@@ -267,7 +266,7 @@ class PaperSearch:
             started = time.perf_counter_ns()
             rows, routes = coordinator.search(vector, k, revision, options, filters)
             elapsed = (time.perf_counter_ns() - started) / 1_000_000
-            return rows[:k], routes, elapsed
+            return rows, routes, elapsed
 
         _, warmed, _ = trial(1)
         most_clusters = max(route["clusters"] for route in warmed)
@@ -278,6 +277,7 @@ class PaperSearch:
         for level in levels:
             if level != 1:
                 trial(level)
+        # 换着顺序测各档，减少某一档总在第一个执行带来的计时偏差。
         for repeat in range(PROBE_RUNS):
             offset = repeat % len(levels)
             for level in levels[offset:] + levels[:offset]:
@@ -307,6 +307,8 @@ class PaperSearch:
         measurements = []
         for level, sample in samples.items():
             per_shard = [{"shard": shard, **entries[level]} for shard, entries in node_measurements]
+            # 同一轮的两个节点计算时间相加，反映计算开销。
+            # 协调端耗时来自真实分布式调用，计入通信、等待和合并。
             compute = [sum(values) for values in zip(*(row["samples_us"] for row in per_shard))]
             elapsed = sorted(row["search_ms"] for row in sample)
             scanned = sum(row["scanned"] for row in per_shard)
@@ -322,7 +324,7 @@ class PaperSearch:
                 "measurements": measurements}
 
     def search(self, body):
-        """先编码问题，再检索。校验模式还会用同一版本做一次全量扫描。"""
+        """处理网页发来的文本。依次编码、检索，再按需校验与高亮。"""
         coordinator = self.coordinator
         k = body.get("k", 5)
         check(type(k) is int and 1 <= k <= 50, "K 须为 1–50 的整数")
@@ -338,13 +340,12 @@ class PaperSearch:
         started = time.perf_counter()
         vector = self.encode(expanded_query or query)
         encoded = time.perf_counter()
+        # 只读一次版本号。中途即使有新论文提交，搜索与校验仍比较同一批数据。
         rev = coordinator.head()
         rows, routes = coordinator.search(vector, k, rev, options, filters)
         elapsed = time.perf_counter()
-        displayed = [
-            {key: value for key, value in row.items() if key != "vector"}
-            for row in rows[:k]
-        ]
+        # 网页展示标题、摘要、距离和来源。384 维向量无需随每条结果传回浏览器。
+        displayed = [{key: value for key, value in row.items() if key != "vector"} for row in rows]
         result = {
             "rows": displayed, "routes": routes, "revision": rev, **options,
             "filters": filters, "encoding_ms": round((encoded - started) * 1000, 3),
@@ -362,6 +363,7 @@ class PaperSearch:
                 "recall": len(set(oracle) & set(actual)) / len(oracle) if oracle else None,
             }
         if highlight or include_excerpts:
+            # 排名完成后才给句子打分。高亮用于核对原文，耗时单独记录。
             explaining = time.perf_counter()
             self.add_excerpts(displayed, vector, highlight, include_excerpts)
             elapsed_ms = round((time.perf_counter() - explaining) * 1000, 3)

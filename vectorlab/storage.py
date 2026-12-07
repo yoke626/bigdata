@@ -55,7 +55,7 @@ class DataNode:
             db.execute("INSERT OR IGNORE INTO progress VALUES (1,0)")
 
     def search_view(self, db, query, params, body):
-        """同一分片的查询共用一份快照，减少重复读库和建索引。"""
+        """取出指定分片的内存快照。这里的快照是某个版本的记录、矩阵和 IVF 索引。"""
         revision, shard = params[:2]
         with self.search_lock:
             latest, rows, index, matrix, norms = self.search_cache.get(
@@ -69,33 +69,62 @@ class DataNode:
                 index = None
             if body.get("mode") == "ivf" and rows and index is None:
                 rows, index, matrix, norms = build_ivf_view(rows, matrix, norms, packed=self.papers)
+            # 旧请求可以读取旧快照，但不能把已缓存的新版本盖掉。
             if revision >= latest:
                 self.search_cache[shard] = (revision, rows, index, matrix, norms)
         return rows, index, matrix, norms
 
+    def apply_revision(self, db, body):
+        """按版本保存一批记录。记录和进度要在同一个 SQLite 事务内更新。"""
+        db.execute("BEGIN IMMEDIATE")
+        revision = body["rev"]
+        applied = db.execute("SELECT rev FROM progress").fetchone()[0]
+        # 协调节点重试时可能重发已经保存过的版本。
+        if revision <= applied:
+            return {"applied": applied}
+        check(revision == applied + 1, "缺少前序版本", 409)
+
+        values = []
+        for row in body["rows"]:
+            vector = row.get("vector")
+            # 删除也写入一行。向量为 NULL 表示从这个版本开始，该 ID 不再可见。
+            values.append((row["id"], revision, json.dumps(vector) if vector is not None else None,
+                           json.dumps(row.get("metadata", {}), ensure_ascii=False)))
+        db.executemany("INSERT INTO versions VALUES (?,?,?,?)", values)
+        db.execute("UPDATE progress SET rev=?", (revision,))
+        return {"applied": revision}
+
+    def snapshot_query(self, db, path, body):
+        """构造读快照的 SQL。每个 ID 只取截至指定版本的最后一条记录。"""
+        params = [body["rev"], body["shard"]]
+        if self.strategy == "hash":
+            db.create_function("hash_shard", 1, lambda ident: shard_for(ident, self.strategy), deterministic=True)
+            where = "rev <= ? AND hash_shard(id) = ?"
+        else:
+            where = "rev <= ? AND id % 2 = ?"
+        if path == "/get":
+            where += " AND id = ?"
+            params.append(body["id"])
+        if path == "/feed":
+            where += " AND id < ?"
+            params.append(body["before"])
+
+        # 先找最新版本，再去掉删除标记。调换顺序会让被删除的旧记录重新出现。
+        query = (
+            f"WITH latest AS (SELECT id, MAX(rev) AS rev FROM versions WHERE {where} GROUP BY id) "
+            "SELECT v.id, v.vector, v.metadata FROM versions v "
+            "JOIN latest USING(id,rev) WHERE v.vector IS NOT NULL"
+        )
+        if self.papers and path != "/get":
+            # 旧库中的图表保留在数据库。它们仍占用原 ID，因此内部按 ID 查重时可见。
+            query += " AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') != 'figure'"
+        return query, params
+
     def handle(self, method, path, body, headers):
+        """处理协调节点发来的内部请求，分片编号和版本号都由协调节点指定。"""
         with database(self.path) as db:
             if (method, path) == ("POST", "/apply"):
-                # 保存数据和更新进度使用同一事务，成功时一起提交。
-                db.execute("BEGIN IMMEDIATE")
-                rev = body["rev"]
-                previous = db.execute("SELECT rev FROM progress").fetchone()[0]
-                if rev <= previous:
-                    return {"applied": previous}
-                check(rev == previous + 1, "缺少前序版本", 409)
-                for row in body["rows"]:
-                    vector = row.get("vector")
-                    db.execute(
-                        "INSERT INTO versions VALUES (?,?,?,?)",
-                        (
-                            row["id"],
-                            rev,
-                            json.dumps(vector) if vector is not None else None,
-                            json.dumps(row.get("metadata", {}), ensure_ascii=False),
-                        ),
-                    )
-                db.execute("UPDATE progress SET rev=?", (rev,))
-                return {"applied": rev}
+                return self.apply_revision(db, body)
             applied = db.execute("SELECT rev FROM progress").fetchone()[0]
             if (method, path) == ("GET", "/health"):
                 return {"applied": applied, "index": self.index, "pid": os.getpid(), "resources": self.resources}
@@ -105,29 +134,9 @@ class DataNode:
                 404,
             )
             rev, shard = body["rev"], body["shard"]
+            # 本机缺少该版本时返回 503，协调节点就能尝试另一个节点上的同一分片。
             check(applied >= rev, "节点正在追赶已提交版本", 503)
-            params = [rev, shard]
-            if self.strategy == "hash":
-                db.create_function("hash_shard", 1, lambda ident: shard_for(ident, self.strategy), deterministic=True)
-                where = "rev <= ? AND hash_shard(id) = ?"
-            else:
-                where = "rev <= ? AND id % 2 = ?"
-            if path == "/get":
-                where += " AND id = ?"
-                params.append(body["id"])
-            if path == "/feed":
-                where += " AND id < ?"
-                params.append(body["before"])
-            # 每个 ID 只看截至该版本的最新记录。向量为空表示这条记录已删除。
-            query = (
-                "WITH latest AS (SELECT id, MAX(rev) AS rev FROM versions WHERE "
-                + where
-                + " GROUP BY id) SELECT v.id, v.vector, v.metadata FROM versions v "
-                "JOIN latest USING(id,rev) WHERE v.vector IS NOT NULL"
-            )
-            if self.papers and path != "/get":
-                # 历史图表不参与计数和检索，内部按 ID 读取时仍检查 ID 是否占用。
-                query += " AND COALESCE(json_extract(v.metadata, '$.atlas_collection'), 'paper') != 'figure'"
+            query, params = self.snapshot_query(db, path, body)
             if path == "/counts":
                 # 同一已提交版本的记录数固定，避免页面轮询反复扫描 SQLite。
                 cached = self.count_cache.get(shard)
@@ -146,6 +155,7 @@ class DataNode:
             options = {**body, "mode": "ivf"} if path == "/measure-probes" else body
             view = self.search_view(db, query, params, options)
 
+        # 此时已拿到内存数据，计算距离期间无需保持 SQLite 连接。
         if path == "/measure-probes":
             return self.measure_probes(view, body)
         started = perf_counter_ns()
@@ -175,27 +185,29 @@ class DataNode:
         return {"measurements": list(measurements.values())}
 
     def rank_view(self, view, body):
+        """先定候选范围，再计算距离。返回当前分片的局部 Top-K。"""
         rows, index, matrix, norms = view
-        target = body["vector"]
+        target, k = body["vector"], body["k"]
         cosine = body.get("metric") == "cosine"
         query_unit = unit_vector(target) if cosine else None
 
         stats = {"total": len(rows), "clusters": 0, "probed": 0}
         filters = body.get("filters", {})
         eligible = {i for i, row in enumerate(rows) if matches_filters(row, filters)} if filters else None
-        # 先确定允许参与排名的行，再一次计算这些行与查询的距离。
+        # positions 是零散候选的行号。大论文分片还可以用 blocks 引用连续的簇。
         ids = index.packed_ids if index is not None else None
         positions = blocks = None
         if body.get("mode") == "ivf" and index is not None:
             query = query_unit if cosine else target
             if self.papers and eligible is None and (ids is not None or len(index.buckets) == 1):
-                buckets, probed = index.select_buckets(query, body["nprobe"], body["k"], cosine)
+                buckets, probed = index.select_buckets(query, body["nprobe"], k, cosine)
                 if probed < len(index.buckets):
                     blocks = buckets
                 else:
+                    # 所有簇都被选中时，直接用整张矩阵精排。
                     stats["full_scan"] = True
             else:
-                positions, probed = index.shortlist(query, body["nprobe"], body["k"], cosine, eligible=eligible)
+                positions, probed = index.shortlist(query, body["nprobe"], k, cosine, eligible=eligible)
             stats.update(clusters=len(index.buckets), probed=probed)
         elif eligible is not None:
             positions = sorted(eligible)
@@ -207,9 +219,9 @@ class DataNode:
         stats["scanned"] = len(rows)
         if blocks is not None:
             stats["scanned"] = sum(map(len, blocks))
-            ranked = top_k_blocks(rows, target, body["k"], query_unit, matrix, norms, ids, blocks)
+            ranked = top_k_blocks(rows, target, k, query_unit, matrix, norms, ids, blocks)
         elif not self.papers:
-            ranked = top_k(rows, target, body["k"], query_unit)
+            ranked = top_k(rows, target, k, query_unit)
         else:
-            ranked = top_k_matrix(rows, target, body["k"], query_unit, matrix=matrix, norms=norms, ids=ids)
+            ranked = top_k_matrix(rows, target, k, query_unit, matrix=matrix, norms=norms, ids=ids)
         return {"rows": ranked, "search": stats}

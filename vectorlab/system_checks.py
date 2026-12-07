@@ -1,4 +1,4 @@
-"""Run the repository's integration checks against an isolated local cluster."""
+"""在隔离的本机集群上运行集成检查，并记录每一步的验证证据。"""
 import io
 import json
 import re
@@ -7,6 +7,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, Thread
+from time import sleep
 from uuid import uuid4
 
 from .common import ROOT
@@ -38,10 +39,20 @@ def report(state="idle"):
 
 
 def write_report(folder, value):
+    """先写完整的临时文件，再替换报告，让轮询只读到完整的 JSON。"""
     target = folder / "report.json"
     staged = target.with_suffix(".part")
     staged.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    staged.replace(target)
+    for attempt in range(10):
+        try:
+            staged.replace(target)
+            return
+        except PermissionError as exc:
+            # Windows 上，网页正在读取旧报告时可能短暂阻止替换。
+            # 等文件句柄关闭后重试，持续失败则交给测试运行器报告错误。
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 9:
+                raise
+            sleep(0.025)
 
 
 def mark_failed(current, error):
@@ -123,10 +134,10 @@ class SystemChecks:
 def run_checks(folder):
     import unittest
 
-    from test_cluster import ClusterTest
+    from tests.test_cluster import ClusterTest
 
     current = json.loads((folder / "report.json").read_text(encoding="utf-8"))
-    # The web service may still be running from before this report schema was introduced.
+    # 网页服务可能仍是旧版进程。用当前格式初始化检查项，兼容旧版生成的报告。
     current["checks"] = report()["checks"]
     by_id = {item["id"]: item for item in current["checks"]}
     lock = Lock()
@@ -150,7 +161,7 @@ def run_checks(folder):
                     observation = {key: event[key] for key in ("label", "kind", "request", "actual")}
                     item["observations"].append(observation)
                     if item["id"] == "concurrent" and observation["kind"] == "http":
-                        # Do not serialize the report while the concurrency test is submitting requests.
+                        # 并发测试期间先把证据留在内存，避免写报告影响并发请求的发出。
                         return
             write_report(folder, current)
 

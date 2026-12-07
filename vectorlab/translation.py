@@ -1,4 +1,4 @@
-"""Translate highlighted English passages to simplified Chinese on the coordinator."""
+"""在协调节点上把高亮英文片段翻译成简体中文。"""
 import json
 import re
 from threading import Lock
@@ -8,7 +8,7 @@ import numpy as np
 from .common import ROOT, Problem, check
 
 
-# OPUS-MT sometimes uses literal wording for common terms in the paper corpus.
+# 翻译模型有时会直译论文术语，这里统一成常用的中文表达。
 TERMS = (
     ("existing works", "现有的工程", "现有研究"),
     ("microservice", "微观服务", "微服务"),
@@ -35,10 +35,10 @@ class MarianTranslator:
             "tokenizer.json", "encoder_model_quantized.onnx", "decoder_model_merged_quantized.onnx"
         )]
         if not all(path.is_file() for path in paths):
-            raise Problem(503, "请先运行 prepare_translation.py 下载译文模型")
+            raise Problem(503, "请先运行 python -m scripts.prepare_translation 下载译文模型")
 
         tokenizer = json.loads(paths[0].read_bytes())
-        # This export has no compiled normalization map. Normalize Unicode before tokenization.
+        # 导出的模型缺少预编译的字符规范化信息，因此在分词前设置 Unicode 规范化方式。
         tokenizer["normalizer"] = {"type": "NFKC"}
         self.tokenizer = Tokenizer.from_str(json.dumps(tokenizer))
         self.tokenizer.enable_truncation(max_length=511)
@@ -50,7 +50,7 @@ class MarianTranslator:
         options.inter_op_num_threads = 1
         self.encoder = InferenceSession(str(paths[1]), options, providers=["CPUExecutionProvider"])
         self.decoder = InferenceSession(str(paths[2]), options, providers=["CPUExecutionProvider"])
-        # ONNX names cached attention inputs `past_key_values` and outputs `present`.
+        # 模型用 past_key_values 接收上一轮的注意力缓存，并用 present 返回更新后的缓存。
         self.cache_names = [item.name.removeprefix("present.") for item in self.decoder.get_outputs()[1:]]
 
     def translate(self, texts):
@@ -82,7 +82,7 @@ class MarianTranslator:
                 break
             next_ids = np.where(finished, self.eos, prediction)[:, None]
             for name, value in zip(self.cache_names, present):
-                # The cached decoder branch reuses the first step's encoder attention.
+                # 后续解码沿用第一步计算的编码器注意力缓存。
                 if step == 0 or ".decoder." in name:
                     cache[f"past_key_values.{name}"] = value
 
@@ -91,7 +91,7 @@ class MarianTranslator:
 
 
 class PassageTranslation:
-    """Keep one model and a bounded cache for repeated excerpts."""
+    """共用一个翻译模型，给重复出现的片段保留容量有限的译文缓存。"""
 
     def __init__(self, *, threads=2):
         self.lock = Lock()

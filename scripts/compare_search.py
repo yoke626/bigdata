@@ -1,8 +1,7 @@
-"""Compare the news recommendation API in exact and IVF modes."""
+"""对比新闻推荐接口在精确检索和 IVF 近似检索下的表现。"""
 import argparse
 from datetime import datetime
 import json
-import math
 from pathlib import Path
 import platform
 import random
@@ -10,7 +9,8 @@ import statistics
 import time
 
 from vectorlab.common import DEFAULT_CONFIG, ROOT, Config, rpc
-from verify_news import exact_top_five
+from .benchmark import latency_percentiles
+from .verify_news import corpus_vectors, exact_top_five
 
 
 METHODS = {"exact": None, "ivf-1": 1, "ivf-4": 4, "ivf-8": 8}
@@ -68,8 +68,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "experiment-results" / "search-comparison")
     args = parser.parse_args()
     cfg = Config(args.config)
-    with (cfg.folder / "news.jsonl").open(encoding="utf-8") as source:
-        vectors = {row["id"]: row["vector"] for row in map(json.loads, source)}
+    vectors = corpus_vectors(cfg)
     status = rpc(cfg.port, "/api/status", timeout=30)
     if status["count"] != len(vectors) or status["pending"] or not all(n["ready"] for n in status["nodes"]):
         parser.error("The initial news corpus and both ready data nodes are required")
@@ -107,9 +106,8 @@ def main():
 
     summary = {}
     for method, rows in results.items():
-        times = sorted(row["ms"] for row in rows)
         summary[method] = {"recall": statistics.mean(row["recall"] for row in rows),
-                           "p50_ms": statistics.median(times), "p95_ms": times[math.ceil(len(times)*.95)-1],
+                           **latency_percentiles(row["ms"] for row in rows),
                            "scanned": statistics.mean(row["scanned"] for row in rows)}
         print(method, summary[method], flush=True)
     report = {"date": datetime.now().astimezone().isoformat(), "platform": platform.platform(),

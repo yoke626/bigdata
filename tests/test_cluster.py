@@ -10,7 +10,6 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from pathlib import Path
 from uuid import uuid4
 
 from vectorlab.common import ROOT, Config, Problem, database, encode, rpc, shard_for
@@ -95,12 +94,7 @@ class ClusterTest(unittest.TestCase):
             conn.request(method, path, None if body is None else encode(body), headers)
             response = conn.getresponse()
             data = json.loads(response.read())
-            self.observe(label or f"{method} {path}", request=sent, kind="http", actual={
-                "expected_status": expected, "status": response.status,
-                "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "body": data,
-            })
-            self.assertEqual(response.status, expected, data)
-            return data
+            elapsed_ms = round((time.monotonic() - started) * 1000, 1)
         except (OSError, http.client.HTTPException, ValueError) as exc:
             self.observe(label or f"{method} {path}", request=sent, kind="http", actual={
                 "error": str(exc), "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
@@ -108,6 +102,12 @@ class ClusterTest(unittest.TestCase):
             raise
         finally:
             conn.close()
+        # 成功或失败由 HTTP 状态和断言决定。写证据的异常不应冒充 HTTP 请求出错。
+        self.observe(label or f"{method} {path}", request=sent, kind="http", actual={
+            "expected_status": expected, "status": response.status, "elapsed_ms": elapsed_ms, "body": data,
+        })
+        self.assertEqual(response.status, expected, data)
+        return data
 
     def search(self, k=5, expected=200, *, label=None):
         return self.request("/api/search", "POST", {"vector": [0, 0, 0], "k": k}, expected=expected, label=label)
@@ -251,7 +251,7 @@ class ClusterTest(unittest.TestCase):
         identity = rpc(self.port, "/_identity", token=self.cfg.token)
         self.observe("重启前的协调节点进程", actual=identity)
         self.cluster_step("stop", "coordinator")
-        # Deterministically reproduce a crash after only node 1 acknowledged a revision.
+        # 只让节点 1 确认新版本，准确复现协调节点在同步一半时崩溃的情况。
         with database(self.cfg.folder / "coordinator.db") as db:
             rev = db.execute("SELECT MAX(rev)+1 FROM journal").fetchone()[0]
             staged = [{"id": 3, "vector": [7, 7, 7], "metadata": {}}]

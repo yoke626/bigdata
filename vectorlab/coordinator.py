@@ -98,15 +98,16 @@ class Coordinator:
             ).fetchone()[0]
 
     def synchronize(self):
-        """按版本补给节点漏掉的写入。调用方已持有写锁。"""
+        """把节点漏掉的写入补齐。调用前先持有 self.lock，串行处理写入与恢复。"""
         for n in range(2):
+            # applied 是该节点已存入 SQLite 的版本，两个节点的进度可以暂时不同。
             progress = self.call(n, "/health")["applied"]
             with database(self.path) as db:
                 for rev, rows in db.execute(
                     "SELECT rev, rows FROM journal WHERE rev>? ORDER BY rev", (progress,)
                 ):
                     self.call(n, "/apply", {"rev": rev, "rows": json.loads(rows)})
-        # 两个数据节点都成功接收后，才把待处理版本设为可读。
+        # 两份都写成功才开放给查询。同步中途抛出异常时，待提交日志留待下次重试。
         with database(self.path) as db:
             db.execute("UPDATE journal SET committed=1 WHERE committed=0")
 
@@ -154,16 +155,19 @@ class Coordinator:
 
     def read_shard(self, shard, path, payload):
         """优先访问该分片的主节点。主节点暂不可用时，试另一个节点的副本。"""
-        for n in (shard, 1 - shard):
+        # 内部下标从 0 开始。分片 0 的主节点是下标 0，副本是下标 1。
+        for node_index in (shard, 1 - shard):
             try:
-                result = self.call(n, path, {**payload, "shard": shard})
-                return result, {"shard": shard, "node": n + 1, "replica": n != shard}
+                result = self.call(node_index, path, {**payload, "shard": shard})
+                return result, {"shard": shard, "node": node_index + 1, "replica": node_index != shard}
             except Problem as exc:
+                # 503 表示节点不可用或版本尚未同步。参数错误应直接返回给调用方。
                 if exc.status != 503:
                     raise
                 if path == "/search":
                     LOG.warning("search mode=%s nprobe=%s revision=%s shard=%s node=%s failed: %s",
-                                payload.get("mode"), payload.get("nprobe"), payload.get("rev"), shard, n + 1, exc)
+                                payload.get("mode"), payload.get("nprobe"), payload.get("rev"),
+                                shard, node_index + 1, exc)
         raise Problem(503, f"分片 {shard} 的主副本均未能响应，请查看节点状态后重试")
 
     def read_record(self, ident, revision):
@@ -175,6 +179,7 @@ class Coordinator:
 
     def collect(self, path, payload):
         """同时查询两个分片，收集它们的结果和实际服务节点。"""
+        # 先把两项任务都交给线程池，再等待结果。每项任务负责一个逻辑分片。
         futures = [self.pool.submit(self.read_shard, shard, path, payload) for shard in range(2)]
         rows, routes = [], []
         for future in futures:
@@ -183,10 +188,9 @@ class Coordinator:
             if path == "/search":
                 # 将实际读取来源附在局部候选上，供全局合并后的每条结果展示。
                 source = route.copy()
-                rows.extend({**row, "source": source} for row in shard_rows)
+                shard_rows = [{**row, "source": source} for row in shard_rows]
                 route.update(result["search"], candidates=len(shard_rows))
-            else:
-                rows.extend(shard_rows)
+            rows.extend(shard_rows)
             routes.append(route)
         return rows, routes
 
@@ -204,7 +208,7 @@ class Coordinator:
         return {"mode": mode, "metric": metric, "nprobe": probes}
 
     def search(self, vector, k, revision, options, filters=None):
-        """单机模式扫描完整快照，分布式模式合并各分片的候选结果。"""
+        """返回全局 Top-K 和查询路由。单机模式用于对照校验。"""
         filters = filters or {}
         if options["mode"] == "single":
             return self.local_search(self.local_view(revision), vector, k, options["metric"],
@@ -213,9 +217,10 @@ class Coordinator:
             check(any(vector), "余弦距离的查询向量不能全为零")
         rows, routes = self.collect("/search", {"vector": vector, "k": k, "rev": revision,
                                                 "filters": filters, **options})
-        # 距离一样时按 ID 排序，保证各分片结果的合并顺序稳定。
+        # 两个分片各返回至多 K 条，合并后只留最靠前的 K 条。
+        # 距离相等时按 ID 排序，与分片内的排序规则保持一致。
         rows.sort(key=lambda row: (row["distance"], row["id"]))
-        return rows, routes
+        return rows[:k], routes
 
     def local_view(self, revision):
         """重放已提交的日志，得到该版本下能读到的全部记录。"""
@@ -223,6 +228,7 @@ class Coordinator:
             newest, cached = self.local_cache
             if revision == newest:
                 return cached
+            # 同一个 ID 可能经历新增、修改和删除。顺序重放后，字典里只留下最终状态。
             rows = {}
             with database(self.path) as db:
                 for (changes,) in db.execute("SELECT rows FROM journal WHERE committed=1 AND rev<=? ORDER BY rev",
@@ -364,6 +370,7 @@ class Coordinator:
             head = self.head()
             if auto_id:
                 ident = valid_id(time.time_ns() // 1000)
+            # 自动分配的 ID 若碰撞，向后找空位。查重与落日志都在同一把写锁内。
             for offset in range(32 if auto_id else 1):
                 candidate = valid_id(ident + offset)
                 previous_row = self.read_record(candidate, head)
@@ -380,6 +387,7 @@ class Coordinator:
                 row["metadata"] = {**previous_row["metadata"], **row["metadata"]}
                 check(len(encode(row["metadata"])) <= 16384, "元数据须为不超过 16 KB 的 JSON 对象")
             rev = head + 1
+            # 日志先独立持久化。进程在同步到一半时退出，重启也能从这里继续。
             with database(self.path) as db:
                 db.execute(
                     "INSERT INTO journal VALUES (?,?,?,?,0)",
@@ -456,9 +464,31 @@ class Coordinator:
                     pass
         return {"action": action, "node": number}
 
+    def write_text_record(self, method, edition, record_id, body, key):
+        """文本先编码成向量，再走同一套版本写入。新增分配 ID，修改保留原有元数据。"""
+        creating = method == "POST"
+        ident = None if creating else valid_id(int(record_id))
+        if edition == "papers":
+            record = self.papers.paper_record(body, new=creating)
+            fingerprint = record["metadata"]
+        else:
+            record = self.news_record(body)
+            fingerprint = None
+        return self.mutate(method, ident, record, key, auto_id=creating,
+                           merge_metadata=not creating, fingerprint=fingerprint)
+
     def handle(self, method, path, body, headers):
         """根据请求的方法和路径选择要执行的操作。"""
         assets = PAPER_FILES if self.papers else NEWS_FILES
+        key = headers.get("Idempotency-Key")
+        if method in ("POST", "PUT"):
+            text_record = re.fullmatch(r"/api/(papers|news)/records(?:/([0-9]+))?", path)
+            if text_record:
+                edition, ident = text_record.groups()
+                enabled = self.papers if edition == "papers" else self.cfg.news
+                # 新增地址不带 ID，修改地址带已存在的 ID。
+                if enabled and method == ("POST" if ident is None else "PUT"):
+                    return self.write_text_record(method, edition, ident, body, key)
         if self.papers:
             if path == "/api/system-checks":
                 if method == "POST":
@@ -467,16 +497,6 @@ class Coordinator:
                     return self.system_checks.status()
             if (method, path) == ("POST", "/api/papers/translate"):
                 return self.papers.translation.handle(body)
-            if (method, path) == ("POST", "/api/papers/records"):
-                record = self.papers.paper_record(body, new=True)
-                return self.mutate(method, None, record, headers.get("Idempotency-Key"),
-                                   auto_id=True, fingerprint=record["metadata"])
-            edit_paper = re.fullmatch(r"/api/papers/records/([0-9]+)", path)
-            if method == "PUT" and edit_paper:
-                ident = valid_id(int(edit_paper[1]))
-                record = self.papers.paper_record(body)
-                return self.mutate(method, ident, record, headers.get("Idempotency-Key"),
-                                   merge_metadata=True, fingerprint=record["metadata"])
             if (method, path) == ("GET", "/api/papers/catalog"):
                 return self.papers.catalog()
             if (method, path) == ("POST", "/api/papers/search"):
@@ -503,12 +523,6 @@ class Coordinator:
             task = re.fullmatch(r"/api/news/experiments/([a-f0-9]{32})", path)
             if method == "GET" and task:
                 return self.experiments.progress(task[1])
-            if (method, path) == ("POST", "/api/news/records"):
-                return self.mutate(method, None, self.news_record(body), headers.get("Idempotency-Key"), auto_id=True)
-            match = re.fullmatch(r"/api/news/records/([0-9]+)", path)
-            if method == "PUT" and match:
-                ident = valid_id(int(match[1]))
-                return self.mutate(method, ident, self.news_record(body), headers.get("Idempotency-Key"), merge_metadata=True)
             if (method, path) == ("POST", "/api/demo/timeout"):
                 return self.timeout_demo()
         if method == "GET" and path in assets:
@@ -530,7 +544,7 @@ class Coordinator:
             filters = paper_filters(body) if self.papers else {}
             rows, routes = self.search(vector, k, rev, options, filters)
             return {
-                "rows": rows[:k],
+                "rows": rows,
                 "routes": routes,
                 "revision": rev,
                 **options,
@@ -541,7 +555,7 @@ class Coordinator:
             rows, routes = self.collect("/list", {"rev": rev})
             return {"rows": sorted(rows, key=lambda r: r["id"]), "revision": rev, "routes": routes}
         if (method, path) == ("POST", "/api/records"):
-            return self.mutate(method, body.get("id"), body, headers.get("Idempotency-Key"))
+            return self.mutate(method, body.get("id"), body, key)
         match = re.fullmatch(r"/api/records/([0-9]+)", path)
         if match:
             ident = valid_id(int(match[1]))
@@ -551,7 +565,7 @@ class Coordinator:
                       "记录不存在", 404)
                 return record
             if method in ("PUT", "DELETE"):
-                return self.mutate(method, ident, body, headers.get("Idempotency-Key"))
+                return self.mutate(method, ident, body, key)
         match = re.fullmatch(r"/api/nodes/([12])/(start|stop)", path)
         if method == "POST" and match:
             return self.control(int(match[1]), match[2])

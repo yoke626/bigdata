@@ -1,16 +1,15 @@
-"""Compare exact search on two clusters serving the same news corpus."""
+"""用同一新闻语料对比两套集群的分片分布和精确检索表现。"""
 import argparse
 from collections import Counter
 from datetime import datetime
 import json
-import math
 from pathlib import Path
 import random
-import statistics
 import time
 
-from vectorlab.common import DEFAULT_CONFIG, ROOT, Config, rpc, shard_for
-from verify_news import exact_top_five
+from vectorlab.common import DEFAULT_CONFIG, NEWS_HASH_CONFIG, ROOT, Config, rpc, shard_for
+from .benchmark import latency_percentiles
+from .verify_news import exact_top_five
 
 
 def split_counts(ids, strategy):
@@ -21,7 +20,7 @@ def split_counts(ids, strategy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parity-config", default=DEFAULT_CONFIG)
-    parser.add_argument("--hash-config", default=ROOT / "news-hash-cluster.json")
+    parser.add_argument("--hash-config", default=NEWS_HASH_CONFIG)
     parser.add_argument("--queries", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--output", type=Path, default=ROOT / "experiment-results" / "sharding-comparison.json")
@@ -71,13 +70,11 @@ def main():
 
     summary = {}
     for strategy in clusters:
-        times = sorted(row["ms"] for row in trials[strategy])
         summary[strategy] = {
             "primary_records": [node["primary"] for node in state[strategy]["nodes"]],
             "even_id_simulation": split_counts(range(2, 2 * len(vectors) + 1, 2), strategy),
             "recall_at_5": 1.0,
-            "p50_ms": statistics.median(times),
-            "p95_ms": times[math.ceil(len(times) * 0.95) - 1],
+            **latency_percentiles(row["ms"] for row in trials[strategy]),
         }
         print(strategy, summary[strategy])
     report = {"date": datetime.now().astimezone().isoformat(), "nodes": state, "query_count": len(queries),

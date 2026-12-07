@@ -1,3 +1,3 @@
 @echo off
-call "%~dp0paper-service.cmd" start
+call "%~dp0scripts\paper-service.cmd" start
 exit /b %errorlevel%

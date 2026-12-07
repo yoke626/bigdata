@@ -3,8 +3,7 @@ __pycache__/
 .ruff_cache/
 *.pyc
 experiment-results/
-/dadake.top.jpg
-/大数据技术课程考核大作业说明 2026.docx
+/docs/local/
 
 # 论文检索的本机环境、运行数据和外部模型
 /.venv/

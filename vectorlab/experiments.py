@@ -11,7 +11,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from .common import ROOT, Problem, check, encode, news_k, rpc, shard_for
+from .common import DEFAULT_CONFIG, NEWS_HASH_CONFIG, Problem, check, encode, news_k, rpc, shard_for
 
 
 class NewsExperiments:
@@ -71,8 +71,8 @@ class NewsExperiments:
             return [("分布式暴力检索", snapshot, {"mode": "exact"}, 1)] + [
                 (f"IVF · {n} 簇", snapshot, {"mode": "ivf", "nprobe": n}, 1) for n in (1, 4, 8)
             ]
-        name = "news-hash-cluster.json" if snapshot["strategy"] == "parity" else "news-cluster.json"
-        port = json.loads((ROOT / name).read_text(encoding="utf-8-sig"))["coordinator"]
+        peer_config = NEWS_HASH_CONFIG if snapshot["strategy"] == "parity" else DEFAULT_CONFIG
+        port = json.loads(peer_config.read_text(encoding="utf-8-sig"))["coordinator"]
         try:
             peer = rpc(port, "/api/news/experiments/snapshot", timeout=15)
         except Problem as exc:

@@ -18,7 +18,6 @@ let latestRoute = null;
 let clusterRequest = 0;
 let topology = null;
 let catalogRevision = null;
-let catalogRequest = 0;
 let catalogLoading = false;
 
 function element(tag, className, value) {
@@ -241,6 +240,7 @@ async function search(sent) {
   if (searchBusy || probeBusy) return;
   setSearchReaction("thinking");
   if (waitingForWarmup()) {
+    // 服务已能接收 HTTP，但文本模型或分片索引可能还在启动。
     queuedSearch = sent;
     setRetrySearch();
     message("查询已提交，预热完成后会自动开始搜索。");
@@ -254,6 +254,7 @@ async function search(sent) {
   byId("submit").textContent = "检索中…";
   message(lastSearch ? "正在检索新结果，下方暂时显示上一次结果。" : "正在检索两个分片，首次 IVF 查询可能需要建索引…");
   try {
+    // 浏览器只提交文字与筛选项。协调节点完成编码、分片查询和全局排名。
     const result = await api("/api/papers/search", sent, AbortSignal.timeout(45000));
     clearResults();
     lastSearch = sent;
@@ -261,6 +262,7 @@ async function search(sent) {
     showResult(result, sent);
     setSearchReaction("laughing");
   } catch (error) {
+    // 失败时保留上一次成功的结果，并记录原查询供重试。
     setSearchReaction();
     const detail = error.name === "TimeoutError" ? "等待协调节点响应超时" : error.message;
     const previous = lastSearch ? "。下方保留上一次成功的结果" : "";
@@ -468,7 +470,7 @@ async function refreshCluster() {
     byId("revision").textContent = `提交版本 ${state.revision}${pending}`;
     showCluster();
     showWarmup();
-    if (!catalogLoading && state.revision !== catalogRevision) void loadCatalog();
+    if (state.revision !== catalogRevision) void loadCatalog();
   } catch (error) {
     if (request !== clusterRequest) return;
     clusterStatusKnown = true;
@@ -507,16 +509,16 @@ async function controlNode(number, action) {
 }
 
 async function loadCatalog() {
-  const request = ++catalogRequest;
+  // 初始化和定时刷新共用同一个请求入口，目录加载期间无需重复读取。
+  if (catalogLoading) return;
   catalogLoading = true;
   try {
     const path = "/api/papers/catalog";
     let catalog = await api(path);
-    for (let i = 0; !catalog.count && i < 10 && request === catalogRequest; i += 1) {
+    for (let i = 0; !catalog.count && i < 10; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       catalog = await api(path);
     }
-    if (request !== catalogRequest) return;
     catalogRevision = catalog.revision;
     for (const [id, values] of Object.entries({
       venue: Object.keys(catalog.venues), year: catalog.years, field: catalog.fields
@@ -532,9 +534,9 @@ async function loadCatalog() {
       if (values.some((value) => String(value) === previous)) select.value = previous;
     }
   } catch (error) {
-    if (request === catalogRequest) message(error.message, true);
+    message(error.message, true);
   } finally {
-    if (request === catalogRequest) catalogLoading = false;
+    catalogLoading = false;
   }
 }
 

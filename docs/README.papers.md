@@ -9,8 +9,8 @@
 Windows 可以双击 `start-paper.cmd` 和 `stop-paper.cmd`。macOS 可以双击 `start.command` 和 `stop.command`。也可以从项目目录运行以下命令。
 
 ```bash
-.venv/bin/python manage.py --config paper-cluster.json start
-.venv/bin/python manage.py --config paper-cluster.json status
+.venv/bin/python manage.py --config config/paper-cluster.json start
+.venv/bin/python manage.py --config config/paper-cluster.json status
 ```
 
 打开 [论文检索页](http://127.0.0.1:8310/)。首次导入扩充语料时，等页面显示「2/2 数据节点可读」和 13,000 篇再测量。已有论文会保留，扩充批次同步到两台数据节点后才对查询可见。下面是几条可以直接搜索的问题。
@@ -20,7 +20,7 @@ Windows 可以双击 `start-paper.cmd` 和 `stop-paper.cmd`。macOS 可以双击
 - 有哪些工作研究工业图像中的异常检测？
 - How do vector indexes handle continuous updates and filtered queries?
 
-停机用 `.venv/bin/python manage.py --config paper-cluster.json stop`。分支附有论文数据及其向量。新克隆需要先准备模型，可以从已有可运行副本复制 `models/e5-small/`，也可以下载如下两个固定版本文件。文件的 SHA-256 记录在 [data/encoding.json](data/encoding.json)。
+停机用 `.venv/bin/python manage.py --config config/paper-cluster.json stop`。分支附有论文数据及其向量。新克隆需要先准备模型，可以从已有可运行副本复制 `models/e5-small/`，也可以下载如下两个固定版本文件。文件的 SHA-256 记录在 [data/encoding.json](../data/encoding.json)。
 
 ```bash
 python3 -m venv .venv
@@ -28,16 +28,16 @@ python3 -m venv .venv
 mkdir -p models/e5-small
 curl --fail --location --output models/e5-small/model.onnx https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/onnx/model_quantized.onnx
 curl --fail --location --output models/e5-small/tokenizer.json https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/tokenizer.json
-.venv/bin/python manage.py --config paper-cluster.json start
+.venv/bin/python manage.py --config config/paper-cluster.json start
 ```
 
 ### 本机资源限制
 
-默认配置将项目的协调节点和两个数据节点限制在同一个可用逻辑 CPU 上，每个进程的 ONNX 和数值计算使用一个线程。Windows 和 Linux 使用进程 CPU 亲和性，其他平台应用计算线程上限。页面的节点栏显示生效的限制。需要恢复默认资源时，把 `paper-cluster.json` 中的 `cpu_cores` 与 `compute_threads` 都设为 `0`，然后重启整个集群。
+默认配置将项目的协调节点和两个数据节点限制在同一个可用逻辑 CPU 上，每个进程的 ONNX 和数值计算使用一个线程。Windows 和 Linux 使用进程 CPU 亲和性，其他平台应用计算线程上限。页面的节点栏显示生效的限制。需要恢复默认资源时，把 `config/paper-cluster.json` 中的 `cpu_cores` 与 `compute_threads` 都设为 `0`，然后重启整个集群。
 
 ## 中文译文
 
-论文卡片会在高亮英文原文下显示中文译文。首次使用请运行 `python prepare_translation.py` 下载约 120 MB 的模型文件。下载完成后，本机协调节点使用 [OPUS-MT 英中模型](https://huggingface.co/Helsinki-NLP/opus-mt-en-zh) 的量化 ONNX 版本生成译文。译文在检索结果显示后单独加载。技术细节以英文原文为准。
+论文卡片会在高亮英文原文下显示中文译文。首次使用请运行 `python -m scripts.prepare_translation` 下载约 120 MB 的模型文件。下载完成后，本机协调节点使用 [OPUS-MT 英中模型](https://huggingface.co/Helsinki-NLP/opus-mt-en-zh) 的量化 ONNX 版本生成译文。译文在检索结果显示后单独加载。技术细节以英文原文为准。
 
 ## 语料与编码
 
@@ -57,8 +57,8 @@ curl --fail --location --output models/e5-small/tokenizer.json https://huggingfa
 扩充数据与向量随项目提供。复建时，使用清单中固定的快照文件和以下命令。
 
 ```powershell
-python prepare_arxiv_papers.py path/to/test.jsonl
-python prepare_papers.py --dir data/arxiv --workers 4 --threads 2 --batch-size 24
+python -m scripts.prepare_arxiv_papers path/to/test.jsonl
+python -m scripts.prepare_papers --dir data/arxiv --workers 4 --threads 2 --batch-size 24
 ```
 
 编码采用 Multilingual E5 Small 的 INT8 ONNX 版本。论文输入为 `passage: 标题 + 摘要`，查询输入为 `query: 问题`。对有效 token 平均池化后做 L2 归一化，两端使用同一编码器。模型参数中输入上限是 512 token。模型文件 SHA-256 对照了 ONNX 仓库固定版本的 LFS 记录。[上游模型说明](https://huggingface.co/intfloat/multilingual-e5-small) · [ONNX 版本](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
@@ -68,8 +68,8 @@ python prepare_papers.py --dir data/arxiv --workers 4 --threads 2 --batch-size 2
 重建语料的步骤如下。OpenAlex 的被引量会随时间更新，复现本次验收请使用已归档的语料快照。使用另一批数据时，为它配置新的 `data_directory`。
 
 ```bash
-.venv/bin/python collect_papers.py --as-of 2026-12-02
-.venv/bin/python prepare_papers.py
+.venv/bin/python -m scripts.collect_papers --as-of 2026-12-02
+.venv/bin/python -m scripts.prepare_papers
 ```
 
 ## 系统结构
@@ -86,20 +86,25 @@ flowchart LR
 
 - 协调节点将查询并发发到两个逻辑分片。各分片先按元数据筛选，再做局部 Top-K，最后由协调节点按距离和 ID 合并。
 - IVF-Flat 对每个分片的向量建簇。若筛选后的候选不足，探测会继续，直到找到足够候选或扫完所有簇。
-- 较大的论文或图表分片在建索引时按簇重排内存矩阵。无筛选的 IVF 请求用连续矩阵视图计算各簇的 Top-K，再合并为分片 Top-K。
-- 两个数据节点都持久化同一个写版本后才提交。单节点停机时，已同步副本可继续提供查询，写入暂时返回 HTTP 503。节点恢复后按日志补齐版本。两个节点都在同一台 Mac，协调节点为单实例。
-- 启停、数据目录与端口由 `paper-cluster.json` 管理。服务仅绑定 loopback。论文版沿用上游 Vector Atlas 的核心、配置、日志与集成测试。[原项目](https://github.com/yoke626/bigdata) · [原有本地补丁说明](PATCH.md)
+- 较大的论文分片在建索引时按簇重排内存矩阵。无筛选的 IVF 请求用连续矩阵视图计算各簇的 Top-K，再合并为分片 Top-K。
+- 两个数据节点都持久化同一个写版本后才提交。单节点停机时，已同步副本可继续提供查询，写入暂时返回 HTTP 503。节点恢复后按日志补齐版本。三个进程都运行在本机，协调节点为单实例。
+- 启停、数据目录与端口由 `config/paper-cluster.json` 管理。服务仅绑定 loopback。论文版沿用上游 Vector Atlas 的核心、配置、日志与集成测试。[原项目](https://github.com/yoke626/bigdata) · [原有本地补丁说明](PATCH.md)
 
 ### 第一次读源码
 
-可以在网页搜索一次，再按请求经过的顺序看代码。这里的 **Top-K** 是距离最近的 K 条记录，**分片**是由不同数据节点负责查询的数据范围。
+先在网页搜一次「参数高效微调」。结果卡片上的「数据节点」和「分片」分别告诉你哪一个进程实际返回了这条论文，以及它属于哪一组数据。默认按论文 ID 的奇偶性把数据分成两组。两个数据节点各负责一组，同时各存一份对方的副本。
 
-1. [manage.py](manage.py) 的 `main` 读配置和启动进程，`serve` 决定每个进程承担的角色。
-2. [papers.js](web/papers.js) 的 `search` 发送搜索问题。后端的 [papers.py](vectorlab/papers.py) 接收问题，用 [paper_vectors.py](vectorlab/paper_vectors.py) 把文字转成向量。
-3. [coordinator.py](vectorlab/coordinator.py) 的 `search` 把同一次查询交给两个分片，再合并排名。主节点下线时，`read_shard` 会尝试另一个数据节点上的副本。
-4. [storage.py](vectorlab/storage.py) 取出对应版本的记录并筛选，[ranking.py](vectorlab/ranking.py) 计算距离。如果选了 IVF，再看 [ivf.py](vectorlab/ivf.py) 如何先挑几组候选向量。
+| 想理解什么 | 从哪里打开 | 读代码时留意什么 |
+|---|---|---|
+| 为什么启动会起来三个进程 | [manage.py](../manage.py) 的 `main`、`serve` | 启动时先开数据节点，再开协调节点。停止顺序相反。子进程从同一个入口根据角色决定做什么。 |
+| 输入文字后发生了什么 | [papers.js](../web/papers.js) 的 `search` → [papers.py](../vectorlab/papers.py) 的 `PaperSearch.search` | 网页只提交文字和筛选条件。协调节点用 E5 编码一次，然后记下当前已提交版本。之后的分片查询与单机校验都使用这个版本。 |
+| 两个节点实际上怎么算 | [coordinator.py](../vectorlab/coordinator.py) 的 `collect` → [storage.py](../vectorlab/storage.py) 的 `snapshot_query`、`rank_view` | 协调节点同时提交两个分片任务。分片先选出在该版本可见的记录，再做筛选和局部 Top-K。 |
+| 精确检索和 IVF 的区别 | [ranking.py](../vectorlab/ranking.py) 的 `top_k_matrix` 与 [ivf.py](../vectorlab/ivf.py) 的 `select_buckets` | 两种方式都用同一距离规则给候选排序。精确检索扫描所有符合筛选的记录，IVF 先按簇中心缩小候选范围。 |
+| 新增、删除和恢复为什么不会乱 | [coordinator.py](../vectorlab/coordinator.py) 的 `mutate`、`synchronize` → [storage.py](../vectorlab/storage.py) 的 `apply_revision` | 先写协调节点日志，再把同一版本发给两个节点。确认两份都成功后，协调节点才标记提交。若中途退出，重启会从未补齐的版本继续。 |
 
-理解写入时可以单独看协调节点的 `mutate` 和 `synchronize`。两份数据都保存成功后，新版本才对查询可见。
+例如 `K=2`，分片 0 返回距离 `0.10、0.40`，分片 1 返回 `0.20、0.30`。协调节点合并后只返回 `0.10、0.20`。两个分片的距离都按从小到大排，相同距离取较小的论文 ID。
+
+数据节点故障时，跟进 `read_shard`。它先试主节点，遇到不可用的 `503` 才去另一个节点读相同分片。若想对照实际请求，可在浏览器开发者工具的「网络」中打开 `/api/papers/search`，检查响应的 `rows`、`routes` 和 `revision`。
 
 ### 接口速查
 
@@ -121,22 +126,22 @@ curl --noproxy '*' http://127.0.0.1:8310/api/papers/search \
 
 ## 答辩验证
 
-答辩材料见[项目答辩说明](<Vector Atlas 课程大作业答辩说明.docx>)和[论文检索版 PPT](<Hakimi Atlas 论文检索系统答辩.pptx>)。
+答辩材料见[项目答辩说明](<defense/Vector Atlas 课程大作业答辩说明.docx>)和[论文检索版 PPT](<defense/Hakimi Atlas 论文检索系统答辩.pptx>)。
 
 页面顶部进入「数据与运行」。在「运行检查」点击「运行检查」，再展开每一项的「查看验证证据」。每项都列出通过条件和实测步骤，可展开查看发送的请求、响应状态、原始数据和耗时。故障项还能查看真实启停命令、协调节点日志、各分片的实际查询路由和协调节点重启前后的 PID。可下载本次 JSON 记录。测试运行在独立端口和临时数据库中，使用便于手算的 3 维样本。
 
 手动核验时，可在「论文管理」载入示例并添加。记下记录 ID，在右侧读出向量和元数据。修改标题或摘要后再读一次，核对向量和字段变化。最后删除这条示例并用原 ID 读取，检查 HTTP 404。也可在检索页对同一查询做故障前后对照。先运行分布式精确检索并记下结果，停止一个数据节点后用原条件重查，核对结果顺序和该分片的「副本接管」标注，随后启动节点并确认恢复可读。
 
-13,000 篇论文的 Recall@5、查询延迟和吞吐量见 [实验报告](results/README.md)、[原始测量数据](results/verification.json) 和 [性能曲线](results/paper-performance.png)。检索页右侧「性能实验记录」也展示这些指标。
+13,000 篇论文的 Recall@5、查询延迟和吞吐量见 [实验报告](../results/README.md)、[原始测量数据](../results/verification.json) 和 [性能曲线](../results/paper-performance.png)。检索页右侧「性能实验记录」也展示这些指标。
 
 ```bash
-.venv/bin/python -m unittest -v test_cluster
-.venv/bin/python verify_papers.py
+.venv/bin/python -m unittest -v tests.test_cluster
+.venv/bin/python -m scripts.verify_papers
 ```
 
 验收脚本使用当前语料的两个节点，运行预热检索、并发、单节点真实停机和协调节点重启。脚本结束后恢复全部服务。用同一问题切换精确、IVF 和 `nprobe`，即可在页面观察每个分片的候选数和 Recall@5。
 
-复测吞吐量可在论文服务运行时，用项目的 Python 环境执行 `python verify_papers.py --performance-only`。该模式执行只读搜索，输出各轮总用时、每条请求的延迟、Recall@5 和每组吞吐量。
+复测吞吐量可在论文服务运行时，用项目的 Python 环境执行 `python -m scripts.verify_papers --performance-only`。该模式执行只读搜索，输出各轮总用时、每条请求的延迟、Recall@5 和每组吞吐量。
 
 在查询结果旁点击「运行对照」，同一个查询向量、数据版本和筛选条件会用于精确检索和各档 IVF。协调端在预热后逐档交错各测 20 次，展示 P50、P95 和这 20 次串行检索的吞吐量。分片计算在内存快照上分开计时，每档跑 5 组，每组 24 次取平均，再对两分片合计耗时取中位数。候选距离数是实际精排的向量数，簇中心距离属于选簇阶段。最大档以当前论文库实际建出的簇数为准。
 

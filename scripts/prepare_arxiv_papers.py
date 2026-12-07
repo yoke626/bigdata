@@ -1,4 +1,4 @@
-"""Build the supplement from a pinned public arXiv metadata snapshot."""
+"""从固定版本的公开 arXiv 元数据中生成扩充语料。"""
 import argparse
 from collections import Counter
 import hashlib
@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import re
 
-from collect_papers import normalize_title
+from vectorlab.common import ROOT
+from .collect_papers import normalize_title
 
 
-ROOT = Path(__file__).resolve().parent
 REVISION = "7576b7717c7a9b8b0f1f9113e3b9c7ea6166c5b6"
 SOURCE = f"https://huggingface.co/datasets/TheDima/arxiv-cs-2022-2026/resolve/{REVISION}/test.jsonl"
 SHA256 = "b879f8119b6d56f4ec22ea05eb977b5271152068090cb4171255ade9dd98d96d"

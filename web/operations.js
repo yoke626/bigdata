@@ -233,19 +233,11 @@ function renderChecks(report) {
   if (report.state === "running") checkPoll = setTimeout(loadChecks, 1200);
 }
 
-async function loadChecks() {
+async function loadChecks(method = "GET") {
+  const starting = method === "POST";
+  if (starting) byId("run-checks").disabled = true;
   try {
-    renderChecks(await request("/api/system-checks"));
-  } catch (error) {
-    byId("run-checks").disabled = false;
-    note("check-message", error.message, "error");
-  }
-}
-
-async function startChecks() {
-  byId("run-checks").disabled = true;
-  try {
-    renderChecks(await request("/api/system-checks", "POST", {}));
+    renderChecks(await request("/api/system-checks", method, starting ? {} : undefined));
   } catch (error) {
     byId("run-checks").disabled = false;
     note("check-message", error.message, "error");
@@ -269,23 +261,23 @@ byId("paper-form").addEventListener("submit", (event) => {
 });
 byId("lookup-form").addEventListener("submit", lookup);
 byId("delete-paper").onclick = () => { void saveRecord("DELETE"); };
-byId("new-paper").onclick = () => {
+function resetPaperForm() {
   retry = null;
   showRecord(null);
   note("paper-message", "");
   note("lookup-message", "");
+}
+byId("new-paper").onclick = () => {
+  resetPaperForm();
   byId("paper-title").focus();
 };
 byId("fill-paper").onclick = () => {
-  retry = null;
-  showRecord(null);
-  note("paper-message", "");
-  note("lookup-message", "");
+  resetPaperForm();
   byId("paper-title").value = "分布式向量检索中的过滤查询";
   byId("paper-field").value = "系统与数据库";
   byId("paper-abstract").value = "本文比较分片内精确搜索与 IVF 近似搜索，分析过滤条件对候选数量、查询延迟和召回率的影响。";
 };
-byId("run-checks").onclick = startChecks;
+byId("run-checks").onclick = () => { void loadChecks("POST"); };
 window.addEventListener("hashchange", selectPane);
 showRecord(null);
 selectPane();

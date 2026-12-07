@@ -54,10 +54,12 @@ def top_k_matrix(rows, target, k, query_unit=None, matrix=None, norms=None, *, i
     dot = matrix @ q
 
     if query_unit is not None:
+        # 查询长度为 1，候选长度已缓存，所以点积除以候选长度就是余弦相似度。
         denom = np.where(norms == 0, 1.0, norms)
         dist = 1.0 - np.clip(dot / denom, -1.0, 1.0)
         dist = np.where(norms == 0, 1.0, dist)
     else:
+        # 平方欧氏距离 = 候选长度² + 查询长度² - 2 × 点积。舍入产生的微小负数归零。
         dist = norms ** 2 + float(q @ q) - 2.0 * dot
         dist = np.maximum(dist, 0.0)
 

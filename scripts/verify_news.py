@@ -1,4 +1,4 @@
-"""Check the running news edition against its prepared, unmodified corpus."""
+"""用尚未修改的初始新闻语料，核验正在运行的新闻版检索结果。"""
 import argparse
 import heapq
 import json
@@ -16,6 +16,12 @@ def exact_top_five(vectors, ident):
         for i, vector in vectors.items() if i != ident))]
 
 
+def corpus_vectors(cfg):
+    """读初始新闻快照，给客户端的暴力检索提供 ID 和向量。"""
+    with (cfg.folder / "news.jsonl").open(encoding="utf-8") as source:
+        return {row["id"]: row["vector"] for row in map(json.loads, source)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
@@ -23,8 +29,7 @@ def main():
     cfg = Config(args.config)
     if not cfg.news:
         parser.error("Use a news cluster configuration")
-    with (cfg.folder / "news.jsonl").open(encoding="utf-8") as source:
-        vectors = {row['id']: row['vector'] for row in map(json.loads, source)}
+    vectors = corpus_vectors(cfg)
     status = rpc(cfg.port, '/api/status', timeout=30)
     if status['count'] != len(vectors) or status['pending']:
         raise SystemExit('Wait until the original corpus is fully imported before testing.')

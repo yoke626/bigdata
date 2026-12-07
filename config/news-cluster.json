@@ -4,6 +4,6 @@
   "dimension": 128,
   "shard_strategy": "parity",
   "timeout_seconds": 10,
-  "data_directory": "runtime/news-2026-full",
+  "data_directory": "../runtime/news-2026-full",
   "news": true
 }

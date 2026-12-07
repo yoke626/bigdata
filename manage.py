@@ -13,6 +13,7 @@ def serve(cfg, role, port):
     with Server(("127.0.0.1", port), Handler) as server:
         server.cfg, server.role = cfg, role
         server.internal = role != "coordinator"
+        # 延后导入，让 CPU 和线程设置先于 NumPy、ONNX 等计算库生效。
         if server.internal:
             from vectorlab.storage import DataNode
 
@@ -39,6 +40,36 @@ def is_running(cfg, role, port):
         return False
 
 
+def start_role(cfg, role, port):
+    """启动子进程并等待它能接收请求。论文语料预热会在后台继续。"""
+    child = cfg.launch(role)
+    log = cfg.folder / f"{role}.log"
+    for _ in range(max(120, int(cfg.timeout * 20))):
+        time.sleep(0.1)
+        if is_running(cfg, role, port):
+            print(f"Started {role} on {port}")
+            return
+        if child.poll() is not None:
+            sys.exit(f"{role} 提前退出，请查看 {log}")
+    sys.exit(f"{role} 启动超时，请查看 {log}")
+
+
+def stop_role(cfg, role, port):
+    """通知子进程自己退出，然后确认它已经停止。"""
+    try:
+        rpc(port, "/_stop", {}, token=cfg.token)
+    except Problem as exc:
+        # 进程可能已退出，来不及返回 HTTP 响应。下面用角色探测确认。
+        if exc.status != 503:
+            sys.exit(str(exc))
+    for _ in range(60):
+        time.sleep(0.1)
+        if not is_running(cfg, role, port):
+            print(f"Stopped {role}")
+            return
+    sys.exit(f"{role} 停止超时，请查看 {cfg.folder / f'{role}.log'}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
@@ -49,11 +80,11 @@ def main():
     roles = {"node1": cfg.nodes[0], "node2": cfg.nodes[1], "coordinator": cfg.port}
     if (cfg.news and args.command in ("start", "serve") and
             not (cfg.folder / "news.jsonl").exists() and not (cfg.folder / "coordinator.db").exists()):
-        sys.exit("Prepare the corpus first: python prepare_news.py --config " + str(cfg.path))
+        sys.exit("Prepare the corpus first: python -m scripts.prepare_news --config " + str(cfg.path))
     if cfg.papers and args.command == "start":
         for folder in (cfg.paper_data, *cfg.paper_supplements):
             if not all((folder / name).is_file() for name in ("papers.jsonl", "vectors.npy", "encoding.json")):
-                sys.exit(f"论文向量文件未就绪，请先运行 prepare_papers.py --dir {folder}")
+                sys.exit(f"论文向量文件未就绪，请先运行 python -m scripts.prepare_papers --dir \"{folder}\"")
 
     if args.command == "serve":
         if not args.role:
@@ -66,35 +97,13 @@ def main():
     if args.command == "stop":
         items.reverse()
     for role, port in items:
-
         running = is_running(cfg, role, port)
         if args.command == "status":
             print(f"{role:<12} {port}  {'online' if running else 'offline'}")
         elif args.command == "start" and not running:
-            proc = cfg.launch(role)
-            for _ in range(max(120, int(cfg.timeout * 20))):
-                time.sleep(0.1)
-                if is_running(cfg, role, port):
-                    print(f"Started {role} on {port}")
-                    break
-                if proc.poll() is not None:
-                    sys.exit(f"{role} 提前退出，请查看 {cfg.folder / (role + '.log')}")
-            else:
-                sys.exit(f"{role} 启动超时，请查看 {cfg.folder / (role + '.log')}")
+            start_role(cfg, role, port)
         elif args.command == "stop" and running:
-            try:
-                rpc(port, "/_stop", {}, token=cfg.token)
-            except Problem as exc:
-                # 停机时连接可能先断开，下面继续确认进程状态。
-                if exc.status != 503:
-                    sys.exit(str(exc))
-            for _ in range(60):
-                time.sleep(0.1)
-                if not is_running(cfg, role, port):
-                    print(f"Stopped {role}")
-                    break
-            else:
-                sys.exit(f"{role} 停止超时，请查看 {cfg.folder / (role + '.log')}")
+            stop_role(cfg, role, port)
     if args.command == "start" and (not args.role or args.role == "coordinator"):
         print(f"Vector Atlas: http://127.0.0.1:{cfg.port}/")
 

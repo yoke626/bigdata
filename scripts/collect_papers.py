@@ -12,7 +12,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 
-ROOT = Path(__file__).resolve().parent
+from vectorlab.common import ROOT
 DIRECTORY = "https://www.ccf.org.cn/Academic_Evaluation/By_category/2026-03-31/870181.shtml"
 AREA = "https://www.ccf.org.cn/Academic_Evaluation/"
 # 每个刊会配置为（OpenAlex 来源 ID、显示名称、来源类型、CCF 分类页面）。

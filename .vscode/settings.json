@@ -1,0 +1,9 @@
+{
+  "files.exclude": {
+    "**/__pycache__": true,
+    ".ruff_cache": true,
+    "runtime": true,
+    "runtime-papers": true,
+    "experiment-results": true
+  }
+}

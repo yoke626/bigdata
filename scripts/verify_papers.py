@@ -11,7 +11,7 @@ import time
 
 import numpy as np
 
-from vectorlab.common import ROOT, Config, Problem, rpc
+from vectorlab.common import PAPER_CONFIG, ROOT, Config, Problem, rpc
 from vectorlab.paper_vectors import PaperEncoder
 
 
@@ -119,7 +119,7 @@ def failover(cfg, request, entry):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "paper-cluster.json")
+    parser.add_argument("--config", type=Path, default=PAPER_CONFIG)
     parser.add_argument("--queries", type=Path, default=ROOT / "data" / "queries.json")
     parser.add_argument("--output", type=Path, default=ROOT / "results" / "verification.json")
     parser.add_argument("--repeats", type=int, default=3)
