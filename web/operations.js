@@ -119,9 +119,11 @@ async function saveRecord(method) {
   });
 }
 
-async function loadRecord(id) {
-  if (!Number.isSafeInteger(id) || id < 0) {
-    note("lookup-message", "请输入有效的记录 ID。", "error");
+async function loadRecord(value) {
+  const text = String(value ?? "").trim().replace(/^#/, "");
+  const id = Number(text);
+  if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(id) || id < 0) {
+    note("lookup-message", "请输入有效的记录 ID，纯数字或带 # 前缀均可。", "error");
     return;
   }
   await withEditor(async () => {
@@ -139,7 +141,7 @@ async function loadRecord(id) {
 
 async function lookup(event) {
   event.preventDefault();
-  await loadRecord(Number(byId("paper-id").value.trim()));
+  await loadRecord(byId("paper-id").value);
 }
 
 function evidenceStep(step, key, expanded) {
@@ -289,5 +291,5 @@ const linked = new URLSearchParams(location.search).get("id");
 if (linked && /^[0-9]+$/.test(linked)) {
   if (location.hash !== "#records") location.hash = "#records";
   byId("paper-id").value = linked;
-  void loadRecord(Number(linked));
+  void loadRecord(linked);
 }

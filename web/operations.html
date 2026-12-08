@@ -54,7 +54,7 @@
         <h2>按 ID 查询</h2>
         <form id="lookup-form" class="lookup-form">
           <label class="visually-hidden" for="paper-id">记录 ID</label>
-          <input id="paper-id" required inputmode="numeric" pattern="[0-9]+" maxlength="16" placeholder="输入记录 ID">
+          <input id="paper-id" required inputmode="numeric" pattern="#?[0-9]+" maxlength="17" placeholder="输入记录 ID，如 810" title="记录 ID 可以是纯数字，也可以带 # 前缀">
           <button type="submit" id="lookup-paper" class="op-button">读取</button>
         </form>
         <p id="lookup-message" class="op-message" role="status"></p>
