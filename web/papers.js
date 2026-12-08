@@ -177,13 +177,18 @@ function showResult(result, sent) {
   note.textContent = "排序使用论文标题与摘要的整体向量。高亮片段在检索后单独评分，供你核对原文。";
   note.hidden = !result.rows.some((row) => row.highlight);
   if (!result.rows.length) message("没有符合条件的论文。可以放宽筛选条件。");
-  for (const { metadata: paper, distance, highlight, source } of result.rows) {
+  for (const { id, metadata: paper, distance, highlight, source } of result.rows) {
     const article = element("article", "paper");
     const head = element("div", "paper-head");
     const preprint = paper.venue_type === "preprint";
     head.append(element("span", "venue", preprint ? "arXiv 预印本" : (paper.venue || "论文")),
       element("span", "", paper.year),
       element("span", "", paper.field));
+    head.append(element("span", "record-id", `#${id}`));
+    const manage = element("a", "record-manage", "管理");
+    manage.href = `/operations?id=${id}`;
+    manage.title = `在「数据与运行」页打开记录 #${id}`;
+    head.append(manage);
     if (!preprint && paper.venue_type !== "manual") head.append(element("span", "", `OpenAlex 被引 ${paper.cited_by ?? "—"}`));
     head.append(element("span", "", `整体相似度 ${(1 - distance).toFixed(3)}`));
     if (source) head.append(resultSource(source));

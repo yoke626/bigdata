@@ -119,9 +119,7 @@ async function saveRecord(method) {
   });
 }
 
-async function lookup(event) {
-  event.preventDefault();
-  const id = Number(byId("paper-id").value.trim());
+async function loadRecord(id) {
   if (!Number.isSafeInteger(id) || id < 0) {
     note("lookup-message", "请输入有效的记录 ID。", "error");
     return;
@@ -137,6 +135,11 @@ async function lookup(event) {
       note("lookup-message", error.message, "error");
     }
   });
+}
+
+async function lookup(event) {
+  event.preventDefault();
+  await loadRecord(Number(byId("paper-id").value.trim()));
 }
 
 function evidenceStep(step, key, expanded) {
@@ -282,3 +285,9 @@ window.addEventListener("hashchange", selectPane);
 showRecord(null);
 selectPane();
 void clusterStatus();
+const linked = new URLSearchParams(location.search).get("id");
+if (linked && /^[0-9]+$/.test(linked)) {
+  if (location.hash !== "#records") location.hash = "#records";
+  byId("paper-id").value = linked;
+  void loadRecord(Number(linked));
+}
